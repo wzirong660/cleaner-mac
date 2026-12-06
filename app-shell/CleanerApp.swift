@@ -40,6 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return
         }
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        // 重新安装后清掉上一次「卸载自己」的哨兵
+        try? FileManager.default.removeItem(at: stateDir.appendingPathComponent("SELF_UNINSTALLED"))
         buildMenu()
         buildWindow()
         showLoading("正在启动清理助手…")
@@ -162,6 +164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         backendPipe = pipe
 
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        // 重新安装后清掉上一次「卸载自己」的哨兵
+        try? FileManager.default.removeItem(at: stateDir.appendingPathComponent("SELF_UNINSTALLED"))
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         if let h = FileHandle(forWritingAtPath: logURL.path) {
             _ = try? h.seekToEnd()
@@ -226,6 +230,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     }
 
     func healthTick() {
+        if FileManager.default.fileExists(atPath: stateDir.appendingPathComponent("SELF_UNINSTALLED").path) {
+            quitting = true
+            NSApp.terminate(nil)
+            return
+        }
         guard ready, !quitting, !restarting else { return }
         if ping() { return }
         restarting = true

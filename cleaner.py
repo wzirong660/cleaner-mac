@@ -82,9 +82,15 @@ def expand(p: str) -> Path:
     return Path(os.path.expanduser(str(p))).resolve()
 
 
-@lru_cache(maxsize=1024)
-def _norm_path_cached(s: str) -> str:
-    """realpath + NFD + casefold，兼容 APFS 大小写不敏感与 Unicode 规范化。"""
+def app_bundle_from(script_path: Path):
+    """从脚本路径反推 .app 根；不在 bundle 里返回 None（H1）。"""
+    for parent in Path(script_path).resolve().parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def _norm_one(s: str) -> str:
     try:
         rp = os.path.realpath(s)
     except OSError:
@@ -92,14 +98,20 @@ def _norm_path_cached(s: str) -> str:
     return unicodedata.normalize("NFD", rp).casefold()
 
 
+@lru_cache(maxsize=256)
+def _norm_prefix_cached(s: str) -> str:
+    """只缓存 prefix（数量少、运行期稳定）；候选路径每次实算，避免符号链接变化后判定陈旧。"""
+    return _norm_one(s)
+
+
 def is_under(path: Path, prefixes) -> bool:
     # 必须用归一化结果判定（realpath + NFD + casefold）：
     # 纯字符串比较会被 `..` 和「符号链接父目录」绕过（C3）。
-    rs = _norm_path_cached(str(path))
+    rs = _norm_one(str(path))
     for pre in prefixes:
         if not pre:
             continue
-        rp = _norm_path_cached(str(pre))
+        rp = _norm_prefix_cached(str(pre))
         if rs == rp or rs.startswith(rp + os.sep):
             return True
     return False
@@ -332,6 +344,8 @@ def _walk(ctx: Ctx):
     seen = set()
 
     def rec(d: Path, depth: int):
+        if is_under(d, ctx.prune_prefixes):     # 目录级判定，子项继承
+            return
         try:
             entries = list(os.scandir(d))
         except PermissionError:
@@ -352,12 +366,15 @@ def _walk(ctx: Ctx):
                 if str(p) in seen:
                     continue
                 seen.add(str(p))
-                if is_under(p, ctx.prune_prefixes):
-                    continue
                 if e.is_dir(follow_symlinks=False):
                     if p.name in ctx.prune_names:
                         continue
                     if p.name == "__pycache__":
+                        try:
+                            if age_days(p.stat().st_mtime) < 1:
+                                continue        # M12：刚生成的字节码缓存先不动
+                        except OSError:
+                            continue
                         dirs.append(p)      # 记为可清理目录，不再深入
                         continue
                     if p.name.endswith((".app", ".photoslibrary", ".photolibrary", ".framework", ".bundle")):
@@ -372,7 +389,7 @@ def _walk(ctx: Ctx):
                 continue
 
     for root in ctx.roots:
-        if root.is_dir():
+        if root.is_dir() and not is_under(root, ctx.prune_prefixes):
             rec(root, 1)
     return files, dirs, empty
 
@@ -823,10 +840,13 @@ def recover_incomplete(ctx: Ctx) -> int:
         for pl in j.get("planned", []):
             src, dst = Path(pl.get("src", "")), Path(pl.get("dst", ""))
             try:
-                if dst.exists() and not src.exists():
-                    entries.append({"src": str(src), "dst": str(dst),
-                                    "size": _du_size(dst) if dst.is_dir() else dst.stat().st_size,
-                                    "is_dir": dst.is_dir()})
+                if dst.exists():
+                    e = {"src": str(src), "dst": str(dst),
+                         "size": _du_size(dst) if dst.is_dir() else dst.stat().st_size,
+                         "is_dir": dst.is_dir()}
+                    if src.exists():
+                        e["note"] = "原位置也有同名文件（跨卷移动中途崩溃的典型形态）"
+                    entries.append(e)
             except OSError:
                 pass
         manifest = {"batch": j.get("batch", d.name), "when": j.get("when", now_str()),
@@ -3085,20 +3105,13 @@ class Handler(BaseHTTPRequestHandler):
     def _self_uninstall(self):
         """把 App（或 App Support 目录）移到隔离区，然后退出。"""
         try:
-            here = Path(__file__).resolve()
-            app_bundle = None
-            for parent in here.parents:
-                if parent.suffix == ".app":
-                    app_bundle = parent
-                    break
-            targets = []
-            if app_bundle is not None:
-                targets = [app_bundle]                     # H1：从脚本位置反推 .app
-            else:
-                candidates = [Path.home() / "Applications/清理助手.app",
-                              Path("/Applications/清理助手.app"),
-                              here.parent]
-                targets = [c for c in candidates if c.exists()]
+            app_bundle = app_bundle_from(Path(__file__).resolve())
+            if app_bundle is None:
+                # 命令行模式：没有 App 可卸载。绝不搬 here.parent（可能是家目录/文稿）
+                self._json({"ok": False, "error": "当前是命令行运行，没有可卸载的 App；"
+                                                  "直接删除 cleaner.py 所在目录即可"})
+                return
+            targets = [app_bundle]
             with _QUARANTINE_LOCK:
                 bid = _batch_id("self-uninstall")
                 bdir = self.ctx.quarantine_dir / bid
@@ -3119,6 +3132,11 @@ class Handler(BaseHTTPRequestHandler):
                                         "size": 0, "is_dir": True})
                     except OSError as exc:  # noqa: BLE001
                         self.ctx.log(f"self-uninstall move failed {src}: {exc}")
+                if not entries:
+                    shutil.rmtree(bdir, ignore_errors=True)
+                    self._json({"ok": False, "error": "没有权限移动 App（可能在 /Applications 且属主为 root），"
+                                                      "请手动删除"}, 500)
+                    return
                 manifest = {"batch": bid, "when": now_str(), "kind": "self-uninstall",
                             "label": "卸载清理助手", "entries": entries, "bytes": 0}
                 (bdir / "manifest.json").write_text(
@@ -3128,9 +3146,19 @@ class Handler(BaseHTTPRequestHandler):
                                 "count": len(entries), "bytes": 0, "label": "卸载清理助手"})
                 self.ctx.save_batches(batches)
                 self.ctx.log(f"self-uninstall: moved {len(entries)} items -> {bdir}")
+                (self.ctx.state_dir / "SELF_UNINSTALLED").write_text(now_str(), encoding="utf-8")
+                self._json({"ok": True,
+                            "msg": "已卸载，App 已移到隔离区；请关闭窗口"})
         except Exception as exc:  # noqa: BLE001
             self.ctx.log(f"self-uninstall failed: {exc}")
+            try:
+                self._json({"ok": False, "error": str(exc)}, 500)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _exit_after_uninstall(self):
         try:
+            time.sleep(0.6)
             self.server.shutdown()
         finally:
             os._exit(0)
@@ -3245,8 +3273,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif path == "/api/self-uninstall":
                 import threading
-                self._json({"ok": True, "msg": "正在卸载清理助手…"})
-                threading.Thread(target=self._self_uninstall, daemon=True).start()
+                self._self_uninstall()          # 同步搬移，内部会发响应；失败则已发 500
+                threading.Thread(target=self._exit_after_uninstall, daemon=True).start()
                 return
             elif path == "/api/quit":
                 import threading
@@ -3414,13 +3442,17 @@ def app_icon_png(ctx: Ctx, app_path: str):
         names = [info.get("CFBundleIconFile"), info.get("CFBundleIconName"),
                  app.stem, "AppIcon", "icon"]
         candidates = []
+        res_resolved = res.resolve()
         for nm in names:
-            if not nm:
-                continue
+            if not nm or "/" in str(nm) or ".." in str(nm):
+                continue                      # M16：拒绝 ../ 与路径分隔符
             for suffix in ("", ".icns", ".png"):
-                p2 = res / (nm + suffix)
-                if p2.is_file():
-                    candidates.append(p2)
+                p2 = res / (str(nm) + suffix)
+                try:
+                    if p2.is_file() and p2.resolve().is_relative_to(res_resolved):
+                        candidates.append(p2)
+                except (OSError, ValueError):
+                    continue
             iconset = res / (nm + ".iconset")
             if iconset.is_dir():
                 candidates.append(iconset)
@@ -3441,10 +3473,15 @@ def app_icon_png(ctx: Ctx, app_path: str):
         with _ICON_LOCK:
             if cached.is_file():
                 return cached.read_bytes()
+            tmp_out = cache_dir / (key + ".tmp.png")   # M16：临时文件 + 原子替换
             r = subprocess.run(["/usr/bin/sips", "-s", "format", "png", "-Z", "128",
-                                str(src), "--out", str(cached)],
+                                str(src), "--out", str(tmp_out)],
                                capture_output=True, timeout=20)
-            if cached.is_file() and cached.stat().st_size > 0:
+            if tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                try:
+                    os.replace(tmp_out, cached)
+                except OSError:
+                    return tmp_out.read_bytes()
                 return cached.read_bytes()
         return None
     except Exception:  # noqa: BLE001
@@ -3847,7 +3884,7 @@ def organize_plan(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
             "bytes": sum(m["size"] for m in moves)}
 
 
-def organize_apply(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
+def _organize_apply_impl(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
     plan = organize_plan(ctx, dir_path, rule)
     if not plan.get("ok"):
         return {"ok": False, "error": plan.get("error")}
@@ -3892,7 +3929,7 @@ def organize_apply(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
             "dir": plan["dir"], "groups": len(plan["groups"])}
 
 
-def organize_undo(ctx: Ctx, batch_id: str) -> dict:
+def _organize_undo_impl(ctx: Ctx, batch_id: str) -> dict:
     with _QUARANTINE_LOCK:
         if not _batch_id_ok(batch_id):
             return {"ok": False, "error": "非法批次号"}
@@ -3933,6 +3970,26 @@ def organize_undo(ctx: Ctx, batch_id: str) -> dict:
     _save_json(ctx.state_dir / "organize_batches.json", batches)
     ctx.log(f"organize undo {batch_id}: restored={restored} failed={failed}")
     return {"ok": True, "restored": restored, "failed": failed}
+
+
+def organize_undo(ctx: Ctx, batch_id: str) -> dict:
+    with _QUARANTINE_LOCK:
+        return _organize_undo_impl(ctx, batch_id)
+
+
+def organize_apply(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
+    with _QUARANTINE_LOCK:
+        return _organize_apply_impl(ctx, dir_path, rule)
+
+
+def ai_undo(ctx: Ctx, batch_id: str) -> dict:
+    with _QUARANTINE_LOCK:
+        return _ai_undo_impl(ctx, batch_id)
+
+
+def ai_archive(ctx: Ctx, paths) -> dict:
+    with _QUARANTINE_LOCK:
+        return _ai_archive_impl(ctx, paths)
 
 
 def organize_batches(ctx: Ctx) -> list:
@@ -4110,7 +4167,7 @@ def _ai_candidate(p: Path, ctx: Ctx, ai_dir: Path) -> bool:
             return False
         if p.name.startswith(".") or p.name.lower().startswith("readme"):
             return False
-        if ".photoslibrary" in str(p):
+        if str(p).lower().find(".photoslibrary") >= 0 or str(p).lower().find(".photolibrary") >= 0:
             return False
         if "归档" in str(p):
             return False
@@ -4260,7 +4317,7 @@ def _ai_archive_dir(ctx: Ctx) -> Path:
     return base / "归档" / time.strftime("%Y-%m")
 
 
-def ai_archive(ctx: Ctx, paths) -> dict:
+def _ai_archive_impl(ctx: Ctx, paths) -> dict:
     """把选中的 AI 文档归档到 ~/Documents/AI产物/归档/年-月/（可撤销）。"""
     dest_root = _ai_archive_dir(ctx)
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -4317,7 +4374,7 @@ def ai_archive(ctx: Ctx, paths) -> dict:
             "bytes": manifest["bytes"], "dir": str(dest_root).replace(str(ctx.home), "~")}
 
 
-def ai_undo(ctx: Ctx, batch_id: str) -> dict:
+def _ai_undo_impl(ctx: Ctx, batch_id: str) -> dict:
     """撤销一次 AI 副产物归档。"""
     with _QUARANTINE_LOCK:
         if not _batch_id_ok(batch_id):

@@ -560,6 +560,50 @@ class ReviewFixTests(Base):
             m.Handler.token = old_token
 
 
+class FinalFixTests(Base):
+    def test_崩溃恢复_两边都存在也记录(self):
+        bdir = self.quarantine / "manual-both"
+        files = bdir / "files"
+        files.mkdir(parents=True)
+        src = self.home / "Documents/x.txt"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("new")
+        dst = files / str(src).lstrip("/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text("old-copy")
+        (bdir / "journal.json").write_text(json.dumps({
+            "batch": "manual-both", "when": "2026-01-01 00:00:00",
+            "kind": "manual", "planned": [{"src": str(src), "dst": str(dst)}]}))
+        n = m.recover_incomplete(self.ctx)
+        self.assertEqual(n, 1)
+        manifest = json.loads((bdir / "manifest.json").read_text())
+        self.assertTrue(manifest["entries"], "两边都存在时也必须记录，不能留孤儿")
+        self.assertIn("note", manifest["entries"][0])
+
+    def test_app_bundle_from(self):
+        self.assertIsNone(m.app_bundle_from(Path("/tmp/some/cleaner.py")))
+        fake = self.tmp / "Demo.app/Contents/Resources/cleaner.py"
+        got = m.app_bundle_from(fake)
+        self.assertIsNotNone(got)
+        self.assertEqual(got.name, "Demo.app")
+
+    def test_notify转义(self):
+        calls = []
+        orig = m.subprocess.run
+        m.subprocess.run = lambda *a, **k: calls.append(a) or type("R", (), {"returncode": 0})()
+        old = self.ctx.config.get("notify")
+        self.ctx.config["notify"] = True
+        try:
+            m.notify(self.ctx, '标题"x', '正文\\n换行"引号')
+        finally:
+            m.subprocess.run = orig
+            self.ctx.config["notify"] = old
+        script = calls[0][0][-1] if calls else ""
+        self.assertTrue(script.startswith("display notification "), script)
+        self.assertIn('\\"', script, "引号必须转义")
+        self.assertNotIn("\n", script, "换行必须被处理")
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"
@@ -719,6 +763,9 @@ class SafetyInvariantTests(Base):
         (proj / "package.json").write_text("{}")
         (proj / "src" / "__pycache__").mkdir()
         (proj / "src/__pycache__/main.cpython-39.pyc").write_bytes(b"x")
+        old_ts = time.time() - 2 * 86400
+        os.utime(proj / "src/__pycache__/main.cpython-39.pyc", (old_ts, old_ts))
+        os.utime(proj / "src" / "__pycache__", (old_ts, old_ts))
         (proj / ".DS_Store").write_text("x")
 
         pending = m.scan(self.ctx, dry_run=False)

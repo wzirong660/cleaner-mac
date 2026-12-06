@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.7.1 — 2026-12-07
+
+- 修复复检补充：H1（CLI 模式拒绝卸载、只搬 .app、没搬动时报错、SELF_UNINSTALLED 哨兵）、
+  C2（organize/ai undo 全程持锁，organize_apply/ai_archive 索引加锁）、
+  C3（候选路径不缓存，消除符号链接变化后的陈旧判定）、M6（_walk 目录级判定，扫描恢复性能）、
+  M13/M12/M17/M16、recover_incomplete「两边都存在」分支
+- 测试 56 个
+
 ## v2.7 — 2026-12-07
 
 - 安全加固：修复外部代码审查的 C1–C6 / H1–H8 全部 Critical/High
