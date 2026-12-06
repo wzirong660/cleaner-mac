@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+._*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 本地状态 / 配置 / 隔离区（绝不入库）
+state/
+quarantine/
+~/清理隔离区/
+*.log
+config.json
+
+# App 构建产物
+app-shell/Cleaner
+*.app/
+build/
+
+# 编辑器
+.vscode/
+.idea/

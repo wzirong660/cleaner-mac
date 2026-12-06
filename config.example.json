@@ -1,0 +1,103 @@
+{
+  "_说明": "复制到 ~/Library/Application Support/副产物清理助手/config.json 后按需修改",
+  "roots": [
+    "~"
+  ],
+  "prune_names": [
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    ".venv",
+    "venv",
+    "site-packages",
+    "dist-packages",
+    "miniconda3",
+    "anaconda3",
+    ".Trash",
+    ".npm",
+    ".conda",
+    ".ssh",
+    ".gnupg",
+    ".cache",
+    ".local",
+    ".gradle",
+    ".m2",
+    ".cargo",
+    ".rustup",
+    ".Trash",
+    "Library"
+  ],
+  "prune_prefixes": [
+    "~/Library",
+    "~/Library/Mobile Documents",
+    "~/.Trash",
+    "~/清理隔离区"
+  ],
+  "sensitive_prefixes": [
+    "~/Documents/私密",
+    "~/Documents/项目",
+    "~/私人"
+  ],
+  "never_suffix": [
+    ".db",
+    ".sqlite",
+    ".db-wal",
+    ".db-shm",
+    ".pem",
+    ".key",
+    ".crt",
+    ".p12",
+    ".mobileprovision",
+    ".app"
+  ],
+  "never_names": [
+    ".DS_Store"
+  ],
+  "thresholds": {
+    "temp_days": 7,
+    "archive_days": 90,
+    "archive_min_mb": 10,
+    "big_file_mb": 300,
+    "big_file_days": 180,
+    "screenshot_days": 30,
+    "downloads_organize_days": 30,
+    "empty_dir_days": 30,
+    "dup_min_kb": 1024,
+    "dup_max_hash_gb": 6,
+    "auto_safe_days": 0
+  },
+  "quarantine": {
+    "dir": "~/清理隔离区",
+    "keep_days": 30
+  },
+  "ai_artifact_dir": "~/Documents/AI产物",
+  "ai_loose_dirs": [
+    "~/Desktop",
+    "~/Documents"
+  ],
+  "ai_md_days": 3,
+  "ai_md_name_hints": [
+    "报告",
+    "清单",
+    "汇总",
+    "总结",
+    "分析",
+    "记录",
+    "方案",
+    "计划",
+    "体检",
+    "复检",
+    "迁移",
+    "草稿",
+    "建议",
+    "备忘",
+    "复盘"
+  ],
+  "review_port": 8890,
+  "auto_apply_safe": false,
+  "notify": false,
+  "protected_apps": [
+    "清理助手"
+  ]
+}

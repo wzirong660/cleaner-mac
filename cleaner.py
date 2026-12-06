@@ -1,0 +1,3287 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""副产物清理助手（cleaner）
+
+目标：定时扫描家目录里的"副产物"（临时文件、缓存、重复文件、旧安装包、
+旧截图、空目录…），安全的直接隔离，敏感的/不确定的进入待确认队列，
+用本地网页逐项确认后才动。
+
+安全模型（重要）：
+  1. 永远不硬删除：所有清理都是"移动到隔离区"（~/清理隔离区/），
+     带 manifest，可以一键撤销；隔离满 N 天（默认 30）才真正删除。
+  2. 敏感目录（私密资料、项目源码、密钥等，见 config.json）里的东西
+     *永远不会* 被自动清理，只会以"敏感"标记进入待确认队列，默认不勾选。
+  3. 只扫描配置里 roots 指定的目录；跳过 Library/iCloud/.git/node_modules/
+     conda 等系统区域；不跟随符号链接。
+  4. 网页服务只绑定 127.0.0.1。
+
+常用命令：
+  python3 cleaner.py scan            # 扫描：自动隔离安全项 + 生成待确认队列
+  python3 cleaner.py scan --dry-run  # 只看不动
+  python3 cleaner.py review          # 打开本地网页逐项确认（默认 127.0.0.1:8890）
+  python3 cleaner.py apply --ids 1,3 # 命令行确认（不经过网页时用）
+  python3 cleaner.py undo            # 撤销最近一批
+  python3 cleaner.py purge           # 立即删除超过保留天数的隔离内容
+  python3 cleaner.py status          # 看状态
+  python3 cleaner.py install         # 安装每日定时任务（launchd，03:30）
+  python3 cleaner.py uninstall       # 卸载定时任务
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import fnmatch
+import hashlib
+import plistlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+LAUNCHD_LABEL = "local.cleaner.schedule"
+
+HTML_NAME = "review.html"
+
+
+# --------------------------------------------------------------------------
+# 基础工具
+# --------------------------------------------------------------------------
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def today_str() -> str:
+    return datetime.now().strftime("%Y%m%d")
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return f"{n:.1f} TB"
+
+
+def expand(p: str) -> Path:
+    return Path(os.path.expanduser(str(p))).resolve()
+
+
+def is_under(path: Path, prefixes) -> bool:
+    s = str(path)
+    for pre in prefixes:
+        if not pre:
+            continue
+        p = str(pre)
+        if s == p or s.startswith(p + os.sep):
+            return True
+    # 兜底：处理 /var -> /private/var 这类符号链接
+    try:
+        rs = os.path.realpath(s)
+        for pre in prefixes:
+            if not pre:
+                continue
+            rp = os.path.realpath(str(pre))
+            if rs == rp or rs.startswith(rp + os.sep):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def safe_rmtree(p: Path) -> None:
+    """只允许删除隔离区里的东西。"""
+    p = p.resolve()
+    if str(p).startswith(str(QUARANTINE_DIR.resolve())) and p != QUARANTINE_DIR.resolve():
+        shutil.rmtree(p, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# 配置与状态
+# --------------------------------------------------------------------------
+DEFAULT_CONFIG = {
+    "_说明": "roots 决定扫描范围；prune 目录整个跳过；sensitive 目录只进待确认且标敏感；阈值单位见名字。",
+    "roots": ["~"],
+    "prune_names": [".git", ".svn", ".hg", "node_modules", ".venv", "venv",
+                    "site-packages", "dist-packages", "miniconda3", "anaconda3",
+                    ".Trash", ".npm", ".conda", ".ssh", ".gnupg",
+                    ".cache", ".local", ".gradle", ".m2", ".cargo", ".rustup",
+                    ".Trash", "Library"],
+    "prune_prefixes": [
+        "~/Library",
+        "~/Library/Mobile Documents",
+        "~/.Trash",
+        "~/清理隔离区",
+    ],
+    # 把你自己"只提醒、不自动清"的目录写在这里（示例）
+    "sensitive_prefixes": [
+        "~/Documents/私密",
+        "~/Documents/项目",
+        "~/私人",
+    ],
+    "never_suffix": [".db", ".sqlite", ".db-wal", ".db-shm", ".pem", ".key",
+                     ".crt", ".p12", ".mobileprovision", ".app"],
+    "never_names": [".DS_Store"],  # 会被特判为安全项，这里只作占位
+    "thresholds": {
+        "temp_days": 7,
+        "archive_days": 90,
+        "archive_min_mb": 10,
+        "big_file_mb": 300,
+        "big_file_days": 180,
+        "screenshot_days": 30,
+        "downloads_organize_days": 30,
+        "empty_dir_days": 30,
+        "dup_min_kb": 1024,
+        "dup_max_hash_gb": 6,
+        "auto_safe_days": 0,
+    },
+    "quarantine": {
+        "dir": "~/清理隔离区",
+        "keep_days": 30,
+    },
+    "ai_artifact_dir": "~/Documents/AI产物",
+    "ai_loose_dirs": ["~/Desktop", "~/Documents"],
+    "ai_md_days": 3,
+    "ai_md_name_hints": ["报告", "清单", "汇总", "总结", "分析", "记录", "方案", "计划",
+                          "体检", "复检", "迁移", "草稿", "建议", "备忘", "复盘"],
+    "review_port": 8890,
+    # 公开默认：只列出来让你确认，不自动隔离
+    "auto_apply_safe": False,
+    "notify": False,
+    # 受保护的 App 片段（bundle id 或名称包含即不可卸载）
+    "protected_apps": ["清理助手"],
+}
+
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+class Ctx:
+    """一次运行的上下文：配置、路径、状态。"""
+
+    def __init__(self, args):
+        self.args = args
+        self._lock = threading.RLock()
+        self.config_path = (Path(args.config).expanduser() if getattr(args, "config", None)
+                            else CONFIG_PATH)
+        self.config_broken = False
+        cfg = {}
+        if self.config_path.is_file():
+            try:
+                cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                    self.config_broken = True
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] config.json 读不了，已备份并用默认配置：{e}", file=sys.stderr)
+                cfg = {}
+                self.config_broken = True
+        self.config = deep_merge(DEFAULT_CONFIG, cfg)
+        if self.config_broken:
+            try:
+                if self.config_path.is_file():
+                    shutil.copyfile(self.config_path,
+                                    self.config_path.with_suffix(".broken.json"))
+            except OSError:
+                pass
+            try:
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self._write_json(self.config_path, self.config)
+            except OSError:
+                pass
+
+        home = expand("~")
+        self.roots = [expand(p) for p in (args.root or self.config["roots"])]
+        self.home = home
+        self.prune_prefixes = [expand(p) for p in self.config["prune_prefixes"]]
+        self.prune_names = set(self.config["prune_names"])
+        self.sensitive = [expand(p) for p in self.config["sensitive_prefixes"]]
+        self.never_suffix = {s.lower() for s in self.config["never_suffix"]}
+        self.never_names = set(self.config.get("never_names") or [])
+        self.downloads = expand(self.config.get("downloads_dir", "~/Downloads"))
+        self.th = self.config["thresholds"]
+
+        state = Path(args.state_dir) if args.state_dir else APP_DIR / "state"
+        self.state_dir = state
+        qdir = Path(args.quarantine_dir) if args.quarantine_dir else expand(self.config["quarantine"]["dir"])
+        global QUARANTINE_DIR
+        QUARANTINE_DIR = qdir
+        self.quarantine_dir = qdir
+        for d in (self.state_dir, state / "reports", qdir):
+            d.mkdir(parents=True, exist_ok=True)
+        self.pending_file = state / "pending.json"
+        self.batches_file = state / "batches.json"
+        self.ignore_file = state / "ignore.json"
+        self.last_scan_file = state / "last_scan.json"
+        self.log_file = state / "cleaner.log"
+
+    # ---- 状态读写 ----
+    def _read_json(self, p: Path, default):
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return default
+
+    def _write_json(self, p: Path, obj):
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(p)
+
+    def pending(self):
+        return self._read_json(self.pending_file, {"generated": None, "items": [], "auto": None})
+
+    def save_pending(self, obj):
+        with self._lock:
+            self._write_json(self.pending_file, obj)
+
+    def batches(self):
+        return self._read_json(self.batches_file, [])
+
+    def save_batches(self, obj):
+        with self._lock:
+            self._write_json(self.batches_file, obj)
+
+    def ignores(self):
+        return self._read_json(self.ignore_file, [])
+
+    def save_ignores(self, obj):
+        with self._lock:
+            self._write_json(self.ignore_file, obj)
+
+    def log(self, msg: str):
+        line = f"{now_str()}  {msg}\n"
+        try:
+            with open(self.log_file, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# --------------------------------------------------------------------------
+# 缓存与扫描状态（性能）
+# --------------------------------------------------------------------------
+_SCAN_LOCK = threading.Lock()
+_SCAN_STATE = {"running": False, "started": 0.0, "last_seconds": 0.0}
+
+
+def _load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _save_json(path: Path, obj):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def scan_running() -> bool:
+    return bool(_SCAN_STATE["running"])
+
+
+def start_scan_async(ctx) -> bool:
+    """后台起一次扫描；已经在扫就返回 False。"""
+    with _SCAN_LOCK:
+        if _SCAN_STATE["running"]:
+            return False
+        _SCAN_STATE["running"] = True
+        _SCAN_STATE["started"] = time.time()
+
+    def run():
+        t0 = time.time()
+        try:
+            scan(ctx, dry_run=False)
+        except Exception as exc:  # noqa: BLE001
+            ctx.log(f"async scan failed: {exc}")
+        finally:
+            with _SCAN_LOCK:
+                _SCAN_STATE["running"] = False
+                _SCAN_STATE["last_seconds"] = round(time.time() - t0, 2)
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+# --------------------------------------------------------------------------
+# 扫描
+# --------------------------------------------------------------------------
+def _walk(ctx: Ctx):
+    """遍历 roots，返回 (files, dirs, empty_dirs)。跳过 prune 区域、软链。"""
+    files, dirs, empty = [], [], []
+    seen = set()
+
+    def rec(d: Path, depth: int):
+        try:
+            entries = list(os.scandir(d))
+        except PermissionError:
+            if not hasattr(ctx, "perm_denied"):
+                ctx.perm_denied = []
+            ctx.perm_denied.append(str(d))
+            return
+        except OSError:
+            return
+        if not entries:
+            empty.append((d, depth))
+            return
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    continue
+                p = Path(e.path)
+                if str(p) in seen:
+                    continue
+                seen.add(str(p))
+                if is_under(p, ctx.prune_prefixes):
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    if p.name in ctx.prune_names:
+                        continue
+                    if p.name == "__pycache__":
+                        dirs.append(p)      # 记为可清理目录，不再深入
+                        continue
+                    if p.name.endswith((".app", ".photoslibrary", ".framework", ".bundle")):
+                        continue
+                    dirs.append(p)
+                    rec(p, depth + 1)
+                elif e.is_file(follow_symlinks=False):
+                    st = e.stat(follow_symlinks=False)
+                    files.append({"path": str(p), "size": st.st_size,
+                                  "mtime": st.st_mtime, "depth": depth})
+            except OSError:
+                continue
+
+    for root in ctx.roots:
+        if root.is_dir():
+            rec(root, 1)
+    return files, dirs, empty
+
+
+def is_sensitive(ctx: Ctx, p) -> bool:
+    return is_under(Path(p), ctx.sensitive)
+
+
+def age_days(mtime: float) -> float:
+    return (time.time() - mtime) / 86400.0
+
+
+def sha256_file(p: str, limit: int) -> str:
+    h = hashlib.sha256()
+    total = 0
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            total += len(chunk)
+            if total > limit:
+                return "big:" + str(total)
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def scan(ctx: Ctx, dry_run: bool = False):
+    th = ctx.th
+    ignores = {(i["path"], i["size"], round(i["mtime"], 0)) for i in ctx.ignores()}
+    files, dirs, empty = _walk(ctx)
+    t0 = time.time()
+
+    items = []          # 待确认
+    auto_items = []     # 自动隔离
+    idx = 0
+
+    def add(kind, path, size, mtime, reason, action="quarantine", sensitive=None, extra=None):
+        nonlocal idx
+        idx += 1
+        if (str(path), size, round(mtime, 0)) in ignores:
+            return
+        it = {"id": f"i{idx:04d}", "kind": kind, "path": str(path), "size": size,
+              "mtime": mtime, "age_days": round(age_days(mtime), 1),
+              "reason": reason, "action": action,
+              "sensitive": is_sensitive(ctx, path) if sensitive is None else sensitive}
+        if extra:
+            it.update(extra)
+        items.append(it)
+
+    # ---- 1. 自动安全项：.DS_Store / __pycache__ / *.pyc / 临时文件 ----
+    temp_days = th["temp_days"]
+    for f in files:
+        p = Path(f["path"])
+        name = p.name
+        suf = p.suffix.lower()
+        if is_sensitive(ctx, p):
+            continue
+        if name == ".DS_Store":
+            auto_items.append({**f, "reason": ".DS_Store（Finder 垃圾）"})
+        elif suf == ".pyc" and age_days(f["mtime"]) >= th["auto_safe_days"]:
+            auto_items.append({**f, "reason": "Python 编译缓存"})
+        elif (suf in (".tmp", ".temp", ".part", ".crdownload", ".download") or
+              name.endswith("~") or name.startswith(".~")):
+            if age_days(f["mtime"]) >= temp_days:
+                auto_items.append({**f, "reason": f"{temp_days} 天前的临时文件"})
+
+    for d in dirs:
+        if d.name == "__pycache__" and not is_sensitive(ctx, d):
+            size = 0
+            try:
+                for dp, _, fns in os.walk(d):
+                    for fn in fns:
+                        try:
+                            size += os.path.getsize(os.path.join(dp, fn))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            auto_items.append({"path": str(d), "size": size, "mtime": d.stat().st_mtime,
+                               "depth": 1, "dir": True, "reason": "__pycache__ 缓存目录"})
+
+    # ---- 2. 重复文件（内容哈希；带缓存 + 并行） ----
+    dot0 = time.time()
+    hash_cache_path = ctx.state_dir / "hash_cache.json"
+    hash_cache = _load_json(hash_cache_path, {})
+    new_hash_cache = {}
+    dup_min = th["dup_min_kb"] * 1024
+    cand = [f for f in files if f["size"] >= dup_min and not is_sensitive(ctx, f["path"])]
+    by_size = {}
+    for f in cand:
+        by_size.setdefault(f["size"], []).append(f)
+    max_hash = int(th["dup_max_hash_gb"] * (1 << 30))
+
+    tasks = []
+    budget = max_hash
+    for size, group in by_size.items():
+        if len(group) < 2:
+            continue
+        for f in group:
+            if budget <= 0:
+                break
+            budget -= size
+            tasks.append(f)
+
+    def hash_one(f):
+        key = "%s|%d|%.3f" % (f["path"], f["size"], f["mtime"])
+        if key in hash_cache:
+            return key, hash_cache[key]
+        try:
+            return key, sha256_file(f["path"], max_hash)
+        except OSError:
+            return key, None
+
+    results = {}
+    if tasks:
+        workers = min(12, max(2, len(tasks)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            for key, h in ex.map(hash_one, tasks):
+                if h:
+                    results[key] = h
+                    new_hash_cache[key] = h
+
+    by_hash = {}
+    for size, group in by_size.items():
+        if len(group) < 2:
+            continue
+        for f in group:
+            key = "%s|%d|%.3f" % (f["path"], f["size"], f["mtime"])
+            h = results.get(key)
+            if h:
+                by_hash.setdefault((size, h), []).append(f)
+
+    if len(new_hash_cache) > 20000:
+        new_hash_cache = dict(list(new_hash_cache.items())[-20000:])
+    cache_hits = sum(1 for f in tasks if "%s|%d|%.3f" % (f["path"], f["size"], f["mtime"]) in hash_cache)
+    ctx.log(f"dup hashing: {len(tasks)} 个候选, 缓存命中 {cache_hits}, 用时 {time.time()-dot0:.2f}s")
+    _save_json(hash_cache_path, new_hash_cache)
+
+    dup_keep = (ctx.config.get("dup_keep") or "newest").lower()
+    for (_size, _h), same in by_hash.items():
+        if len(same) < 2:
+            continue
+        same.sort(key=lambda x: x["mtime"], reverse=(dup_keep != "oldest"))
+        keep = same[0]
+        for dup in same[1:]:
+            add("duplicate", dup["path"], dup["size"], dup["mtime"],
+                f"与较早/较新的副本内容相同（保留：{keep['path']}）",
+                extra={"keep": keep["path"]})
+
+    # ---- 3. 旧安装包/压缩包 ----
+    arch_suf = {".dmg", ".pkg", ".iso", ".zip", ".7z", ".rar", ".tar", ".gz",
+                ".tgz", ".bz2", ".xz", ".zst"}
+    arch_min = th["archive_min_mb"] * 1024 * 1024
+    for f in files:
+        p = Path(f["path"])
+        suf = p.suffix.lower()
+        if suf not in arch_suf or f["size"] < arch_min:
+            continue
+        if age_days(f["mtime"]) < th["archive_days"]:
+            continue
+        if str(p).startswith(str(ctx.quarantine_dir)):
+            continue
+        add("archive", p, f["size"], f["mtime"],
+            f"{int(age_days(f['mtime']))} 天没动的安装包/压缩包（阈值 {th['archive_days']} 天）")
+
+    # ---- 4. 大而旧的文件（同时参考 Finder 的「上次使用时间」） ----
+    big = th["big_file_mb"] * 1024 * 1024
+    for f in files:
+        if f["size"] >= big and age_days(f["mtime"]) >= th["big_file_days"]:
+            p = Path(f["path"])
+            if suf_never(ctx, p):
+                continue
+            last_used = _last_used_ts(p)
+            if last_used is not None and age_days(last_used) < th["big_file_days"]:
+                continue
+            add("big_file", p, f["size"], f["mtime"],
+                f"{int(age_days(f['mtime']))} 天没动的大文件（{human(f['size'])}），删前请确认")
+
+    # ---- 5. 旧截图 ----
+    shot_re = re.compile(r"^(Screen Shot|Screenshot|截屏|屏幕快照|CleanShot)", re.I)
+    for f in files:
+        p = Path(f["path"])
+        if shot_re.match(p.name) and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".mov", ".mp4"):
+            if age_days(f["mtime"]) >= th["screenshot_days"] and not is_sensitive(ctx, p):
+                add("screenshot", p, f["size"], f["mtime"],
+                    f"{int(age_days(f['mtime']))} 天前的截图/录屏（阈值 {th['screenshot_days']} 天）")
+
+    # ---- 6. 空目录 ----
+    for d, depth in empty:
+        if depth <= 1:
+            continue
+        if is_sensitive(ctx, d) or is_under(d, ctx.prune_prefixes):
+            continue
+        if d.name in ctx.prune_names:
+            continue
+        try:
+            st = d.stat()
+        except OSError:
+            continue
+        if age_days(st.st_mtime) >= th["empty_dir_days"]:
+            add("empty_dir", d, 0, st.st_mtime,
+                f"{int(age_days(st.st_mtime))} 天前的空目录（阈值 {th['empty_dir_days']} 天）",
+                extra={"dir": True})
+
+    # ---- 6.5 AI 一次性文档（md） ----
+    ai_days = ctx.config.get("ai_md_days", th.get("ai_md_days", 3))
+    hints = tuple(ctx.config.get("ai_md_name_hints") or [])
+    loose = [expand(x) for x in (ctx.config.get("ai_loose_dirs") or [])]
+    ai_dir = expand(ctx.config.get("ai_artifact_dir", "~/Documents/AI产物"))
+    keep_md = {"readme.md", "readme-给glm.md", "agents.md", "changelog.md", "license.md"}
+
+    for f in files:
+        p = Path(f["path"])
+        if p.suffix.lower() != ".md" or p.name.lower() in keep_md:
+            continue
+        age = age_days(f["mtime"])
+        if age < ai_days:
+            continue
+        in_ai = is_under(p, [ai_dir])
+        in_loose = any(os.path.realpath(str(p.parent)) == os.path.realpath(str(d)) for d in loose)
+        hinted = any(h in p.name for h in hints)
+        if in_ai or (in_loose and hinted):
+            add("ai_doc", p, f["size"], f["mtime"],
+                f"AI 一次性文档，{int(age)} 天没看"
+                + ("（AI 产物目录）" if in_ai else ""),
+                sensitive=False)
+
+    # ---- 7. Downloads 整理建议（不删，只归档） ----
+    dl = ctx.downloads
+    if dl.is_dir() and not is_sensitive(ctx, dl):
+        try:
+            dl_entries = list(os.scandir(dl))
+        except PermissionError:
+            if not hasattr(ctx, "perm_denied"):
+                ctx.perm_denied = []
+            ctx.perm_denied.append(str(dl))
+            dl_entries = []
+        except OSError:
+            dl_entries = []
+        for e in dl_entries:
+            try:
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                st = e.stat()
+            except OSError:
+                continue
+            if age_days(st.st_mtime) < th["downloads_organize_days"]:
+                continue
+            add("organize", Path(e.path), st.st_size, st.st_mtime,
+                f"Downloads 里 {int(age_days(st.st_mtime))} 天没动，建议归档到 Downloads/归档/年-月/",
+                action="organize")
+
+    # ---- 同一路径去重：保留优先级最高的一条，其余原因合并 ----
+    priority = {"duplicate": 0, "archive": 1, "big_file": 2, "screenshot": 3,
+                "empty_dir": 4, "ai_doc": 5, "organize": 6}
+    merged = {}
+    for it in items:
+        key = it["path"]
+        if key not in merged:
+            merged[key] = it
+        else:
+            old = merged[key]
+            if priority.get(it["kind"], 9) < priority.get(old["kind"], 9):
+                it["reason"] = old["reason"] + "；" + it["reason"]
+                merged[key] = it
+            elif it["reason"] not in old["reason"]:
+                old["reason"] = old["reason"] + "；" + it["reason"]
+    items = list(merged.values())
+
+    # ---- 排序 ----
+    order = {"duplicate": 0, "big_file": 1, "archive": 2, "screenshot": 3,
+             "empty_dir": 4, "ai_doc": 5, "organize": 6}
+    items.sort(key=lambda x: (order.get(x["kind"], 9), -x["size"]))
+
+    # ---- 安全项：自动清 vs 放进待确认 ----
+    auto_batch = None
+    auto_apply = ctx.config.get("auto_apply_safe", True) and not dry_run
+    if auto_items:
+        if auto_apply:
+            auto_batch = quarantine_batch(ctx, auto_items, kind="auto",
+                                         label="自动清理安全项")
+        else:
+            for it in auto_items:
+                add("safe", Path(it["path"]), it.get("size", 0), it.get("mtime", 0),
+                    it.get("reason", "安全项"), extra={"dir": bool(it.get("dir"))})
+
+    pending = {"generated": now_str(),
+               "scan_seconds": round(time.time() - t0, 1),
+               "files_scanned": len(files),
+               "auto": auto_batch,
+               "items": items,
+               "perm_denied": sorted(set(getattr(ctx, "perm_denied", []) or []))}
+    with ctx._lock:
+        ctx.save_pending(pending)
+    if not dry_run and ctx.config.get("purge_on_scan", True):
+        try:
+            purge(ctx)
+        except Exception as exc:  # noqa: BLE001
+            ctx.log(f"purge on scan failed: {exc}")
+    ctx._write_json(ctx.last_scan_file, {"when": now_str(), "files": len(files),
+                                         "pending": len(items),
+                                         "auto": (auto_batch or {}).get("count", 0)})
+    write_report(ctx, pending)
+    if getattr(ctx, "perm_denied", None):
+        ctx.log("permission denied: " + ", ".join(sorted(set(ctx.perm_denied))[:20]))
+    ctx.log(f"scan: files={len(files)} pending={len(items)} auto={(auto_batch or {}).get('count', 0)}")
+    return pending
+
+
+def suf_never(ctx: Ctx, p: Path) -> bool:
+    return p.suffix.lower() in ctx.never_suffix or p.name in ctx.never_names
+
+
+def write_report(ctx: Ctx, pending: dict):
+    lines = [f"# 清理助手扫描报告 {pending['generated']}", "",
+             f"- 扫描文件：{pending.get('files_scanned', '?')}",
+             f"- 待确认：{len(pending.get('items', []))} 项",
+             f"- 自动隔离：{(pending.get('auto') or {}).get('count', 0)} 项", ""]
+    auto = pending.get("auto") or {}
+    if auto.get("items"):
+        lines += ["## 自动隔离", ""]
+        for it in auto["items"][:200]:
+            lines.append(f"- `{it['path']}`（{human(it['size'])}）")
+        lines.append("")
+    by_kind = {}
+    for it in pending.get("items", []):
+        by_kind.setdefault(it["kind"], []).append(it)
+    names = {"duplicate": "重复文件", "big_file": "大文件", "archive": "旧安装包/压缩包",
+             "screenshot": "旧截图", "empty_dir": "空目录", "organize": "整理建议",
+             "safe": "安全项", "ai_doc": "AI 一次性文档"}
+    for kind, its in by_kind.items():
+        lines += [f"## {names.get(kind, kind)}（{len(its)}）", ""]
+        for it in its:
+            flag = "【敏感】" if it.get("sensitive") else ""
+            lines.append(f"- {flag}`{it['path']}` — {human(it['size'])}，{it['reason']}")
+        lines.append("")
+    try:
+        (ctx.state_dir / "reports" / f"{today_str()}.md").write_text("\n".join(lines), encoding="utf-8")
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# 隔离区 / 撤销 / 清理
+# --------------------------------------------------------------------------
+def _run_admin(shell_cmd: str):
+    """用 osascript 以管理员权限执行 shell 命令（会弹系统密码框）。"""
+    esc = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
+    apple = 'do shell script "' + esc + '" with administrator privileges'
+    try:
+        r = subprocess.run(["/usr/bin/osascript", "-e", apple],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode == 0:
+            return True, ""
+        msg = (r.stderr or r.stdout or "").strip().splitlines()
+        return False, (msg[-1] if msg else "管理员操作失败")
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def _shq(p) -> str:
+    return shlex.quote(str(p))
+
+
+def _batch_id(kind: str) -> str:
+    return f"{kind}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+
+def _rollback_quarantine(ctx: Ctx, moved):
+    """把已移动的条目移回原处（用于批量失败回滚）。"""
+    normal = [m for m in moved if not m.get("admin")]
+    admin = [m for m in moved if m.get("admin")]
+    for m in normal:
+        try:
+            if m["dst"].exists():
+                Path(m["src"]).parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(m["dst"]), str(m["src"]))
+        except OSError as exc:
+            ctx.log(f"rollback failed {m['dst']} -> {m['src']}: {exc}")
+    if admin:
+        lines = []
+        for m in admin:
+            lines.append("mkdir -p " + _shq(Path(m["src"]).parent))
+            lines.append("mv " + _shq(m["dst"]) + " " + _shq(m["src"]))
+            if m.get("uid") is not None:
+                lines.append("chown -R %d:%d %s" % (int(m["uid"]), int(m.get("gid", 0)), _shq(m["src"])))
+        ok, err = _run_admin(" ; ".join(lines))
+        if not ok:
+            ctx.log(f"admin rollback failed: {err}")
+
+
+def recover_incomplete(ctx: Ctx) -> int:
+    """启动时检查隔离区里「有 journal 没 manifest」的批次（上次崩溃留下的），补成可撤销批次。"""
+    if not ctx.quarantine_dir.is_dir():
+        return 0
+    recovered = 0
+    try:
+        dirs = [d for d in ctx.quarantine_dir.iterdir() if d.is_dir()]
+    except OSError:
+        return 0
+    for d in dirs:
+        jf, mf = d / "journal.json", d / "manifest.json"
+        if not jf.is_file() or mf.is_file():
+            continue
+        try:
+            j = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            jf.unlink(missing_ok=True)
+            continue
+        entries = []
+        for pl in j.get("planned", []):
+            src, dst = Path(pl.get("src", "")), Path(pl.get("dst", ""))
+            try:
+                if dst.exists() and not src.exists():
+                    entries.append({"src": str(src), "dst": str(dst),
+                                    "size": _du_size(dst) if dst.is_dir() else dst.stat().st_size,
+                                    "is_dir": dst.is_dir()})
+            except OSError:
+                pass
+        manifest = {"batch": j.get("batch", d.name), "when": j.get("when", now_str()),
+                    "kind": "recovered", "label": (j.get("label") or "") + "（崩溃恢复）",
+                    "entries": entries, "bytes": sum(e["size"] for e in entries)}
+        mf.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        jf.unlink(missing_ok=True)
+        batches = ctx.batches()
+        batches.append({"batch": manifest["batch"], "when": manifest["when"], "kind": "recovered",
+                        "count": len(entries), "bytes": manifest["bytes"],
+                        "label": manifest["label"]})
+        ctx.save_batches(batches)
+        recovered += 1
+        ctx.log(f"recovered crashed batch {manifest['batch']} ({len(entries)} entries)")
+    return recovered
+
+
+def quarantine_batch(ctx: Ctx, entries, kind="manual", label=""):
+    """事务化把 entries 移进隔离区：先预检 → 移动 → 任一失败整批回滚；崩溃可恢复。"""
+    bid = _batch_id(kind)
+    bdir = ctx.quarantine_dir / bid
+    files_dir = bdir / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+    journal = {"batch": bid, "when": now_str(), "kind": kind, "label": label, "planned": []}
+    manifest = {"batch": bid, "when": journal["when"], "kind": kind, "label": label, "entries": []}
+
+    valid = []
+    for e in entries:
+        src = Path(e["path"] if isinstance(e, dict) else e)
+        try:
+            if src.is_symlink() or not src.exists():
+                manifest["entries"].append({"src": str(src), "error": "不存在或无法移动"})
+                continue
+            rel = str(src).lstrip(os.sep)
+            dst = files_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                dst = dst.with_name(dst.name + f".{int(time.time()*1000)%100000}")
+            st = src.stat()
+            size = _du_size(src) if src.is_dir() else st.st_size
+            valid.append({"src": src, "dst": dst, "size": size, "is_dir": src.is_dir(),
+                          "uid": st.st_uid, "gid": st.st_gid})
+            journal["planned"].append({"src": str(src), "dst": str(dst)})
+        except Exception as exc:  # noqa: BLE001
+            manifest["entries"].append({"src": str(src), "error": str(exc)})
+
+    if not valid:
+        shutil.rmtree(bdir, ignore_errors=True)
+        return {"batch": bid, "error": "没有任何可移动的条目", "count": 0, "bytes": 0}
+
+    (bdir / "journal.json").write_text(json.dumps(journal, ensure_ascii=False), encoding="utf-8")
+
+    moved, admin_pending, failed = [], [], []
+    for m in valid:
+        try:
+            shutil.move(str(m["src"]), str(m["dst"]))
+            moved.append(m)
+        except (PermissionError, OSError):
+            admin_pending.append(m)
+        except Exception as exc:  # noqa: BLE001
+            failed.append((m, str(exc)))
+
+    if admin_pending:
+        lines = []
+        for m in admin_pending:
+            lines.append("mkdir -p " + _shq(m["dst"].parent))
+            lines.append("mv " + _shq(m["src"]) + " " + _shq(m["dst"]))
+        lines.append("chown -R %d:%d %s" % (os.getuid(), os.getgid(), _shq(files_dir)))
+        ok, err = _run_admin(" ; ".join(lines))
+        for m in admin_pending:
+            if ok and m["dst"].exists():
+                m["admin"] = True
+                moved.append(m)
+            else:
+                failed.append((m, err or "需要管理员权限"))
+
+    if failed:
+        _rollback_quarantine(ctx, moved)
+        manifest["rolled_back"] = True
+        manifest["errors"] = [f"{m['src']}：{e}" for m, e in failed[:10]]
+        manifest["bytes"] = 0
+        (bdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                                            encoding="utf-8")
+        try:
+            (bdir / "journal.json").unlink()
+        except FileNotFoundError:
+            pass
+        ctx.log(f"quarantine ROLLED BACK {bid}: {manifest['errors'][:3]}")
+        return {"batch": bid, "rolled_back": True, "count": 0, "bytes": 0,
+                "error": "；".join(manifest["errors"][:5])}
+
+    total = sum(m["size"] for m in moved)
+    for m in moved:
+        e = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
+             "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"]}
+        if m.get("admin"):
+            e["admin"] = True
+        manifest["entries"].append(e)
+    manifest["bytes"] = total
+    (bdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                                        encoding="utf-8")
+    try:
+        (bdir / "journal.json").unlink()
+    except FileNotFoundError:
+        pass
+    batches = ctx.batches()
+    batches.append({"batch": bid, "when": manifest["when"], "kind": kind,
+                    "count": len(moved), "bytes": total, "label": label})
+    ctx.save_batches(batches)
+    ctx.log(f"quarantine batch {bid}: {len(moved)} entries, {human(total)}")
+    return {"batch": bid, "count": len(moved), "bytes": total, "when": manifest["when"],
+            "kind": kind, "label": label}
+
+
+def organize_files(ctx: Ctx, items):
+    """把 Downloads 旧文件归档到 Downloads/归档/年-月/。"""
+    dl = ctx.downloads
+    month = datetime.now().strftime("%Y-%m")
+    type_map = {
+        "images": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".svg", ".psd"},
+        "docs": {".pdf", ".md", ".docx", ".doc", ".xlsx", ".pptx", ".txt", ".csv", ".pages", ".key", ".numbers"},
+        "archives": {".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".dmg", ".pkg", ".iso"},
+        "media": {".mp4", ".mov", ".mkv", ".mp3", ".wav", ".m4a"},
+    }
+    moved = []
+    for it in items:
+        src = Path(it["path"])
+        if not src.is_file():
+            continue
+        sub = "其它"
+        for k, exts in type_map.items():
+            if src.suffix.lower() in exts:
+                sub = k
+                break
+        dst_dir = dl / "归档" / month / sub
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        dst = dst_dir / src.name
+        if dst.exists():
+            dst = dst.with_name(f"{src.stem}-{int(time.time()%100000)}{src.suffix}")
+        try:
+            shutil.move(str(src), str(dst))
+            moved.append({"src": str(src), "dst": str(dst)})
+        except OSError as exc:
+            ctx.log(f"organize failed {src}: {exc}")
+    return moved
+
+
+def apply_items(ctx: Ctx, ids, action="quarantine"):
+    pending = ctx.pending()
+    items = {it["id"]: it for it in pending.get("items", [])}
+    chosen = [items[i] for i in ids if i in items]
+    if not chosen:
+        return {"ok": False, "error": "没有选中任何条目"}
+    if action == "quarantine":
+        chosen = [it for it in chosen if it["action"] == "quarantine"]
+        batch = quarantine_batch(ctx, chosen, kind="manual", label="网页确认清理")
+        if batch.get("error"):
+            return {"ok": False, "error": batch["error"]}
+        chosen_ids = {c["id"] for c in chosen}
+        with ctx._lock:
+            latest = ctx.pending()
+            latest["items"] = [it for it in latest.get("items", [])
+                               if it["id"] not in chosen_ids]
+            ctx.save_pending(latest)
+        ignored = ctx.ignores()
+        ctx.save_ignores(ignored)
+        return {"ok": True, "batch": batch["batch"], "count": len(chosen),
+                "bytes": batch["bytes"]}
+    if action == "organize":
+        chosen = [it for it in chosen if it["action"] == "organize"]
+        moved = organize_files(ctx, chosen)
+        chosen_ids = {c["id"] for c in chosen}
+        with ctx._lock:
+            latest = ctx.pending()
+            latest["items"] = [it for it in latest.get("items", [])
+                               if it["id"] not in chosen_ids]
+            ctx.save_pending(latest)
+        total = 0
+        for m in moved:
+            try:
+                total += os.path.getsize(m["dst"])
+            except OSError:
+                pass
+        return {"ok": True, "count": len(moved), "bytes": total}
+    if action == "keep":
+        ignored = ctx.ignores()
+        chosen_ids = set()
+        for it in chosen:
+            ignored.append({"path": it["path"], "size": it["size"],
+                            "mtime": it["mtime"], "when": now_str()})
+            chosen_ids.add(it["id"])
+        ctx.save_ignores(ignored)
+        pending["items"] = [it for it in pending.get("items", []) if it["id"] not in chosen_ids]
+        with ctx._lock:
+            ctx.save_pending(pending)
+        return {"ok": True, "count": len(chosen)}
+    return {"ok": False, "error": f"未知操作 {action}"}
+
+
+def undo_batch(ctx: Ctx, batch_id=None):
+    batches = ctx.batches()
+    if not batches:
+        return {"ok": False, "error": "没有可撤销的批次"}
+    if not batch_id:
+        batch_id = batches[-1]["batch"]
+    bdir = ctx.quarantine_dir / batch_id
+    mf = bdir / "manifest.json"
+    if not mf.is_file():
+        return {"ok": False, "error": f"找不到批次 {batch_id} 的 manifest"}
+    manifest = json.loads(mf.read_text(encoding="utf-8"))
+    restored = failed = 0
+    admin_entries = []
+    for e in manifest["entries"]:
+        if "error" in e:
+            continue
+        src, dst = Path(e["src"]), Path(e["dst"])
+        if not dst.exists():
+            continue
+        if e.get("admin"):
+            admin_entries.append(e)
+            continue
+        try:
+            if src.exists():
+                src = src.with_name(src.name + f".restored-{int(time.time())}")
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+            restored += 1
+        except OSError as exc:
+            failed += 1
+            ctx.log(f"undo failed {dst} -> {src}: {exc}")
+
+    if admin_entries:
+        lines = []
+        for e in admin_entries:
+            src = Path(e["src"])
+            lines.append("mkdir -p " + _shq(src.parent))
+            lines.append("mv " + _shq(e["dst"]) + " " + _shq(src))
+            if e.get("uid") is not None:
+                lines.append("chown -R %d:%d %s" % (int(e["uid"]), int(e.get("gid", 0)), _shq(src)))
+        ok, err = _run_admin(" ; ".join(lines))
+        if ok:
+            restored += len(admin_entries)
+        else:
+            failed += len(admin_entries)
+            ctx.log(f"admin undo failed: {err}")
+
+    batches = [b for b in batches if b["batch"] != batch_id]
+    ctx.save_batches(batches)
+    shutil.rmtree(bdir, ignore_errors=True)
+    ctx.log(f"undo {batch_id}: restored={restored} failed={failed}")
+    return {"ok": True, "restored": restored, "failed": failed}
+
+
+def purge_batch(ctx: Ctx, batch_id: str):
+    """永久删除某一批隔离文件（用户主动确认，不可恢复）。"""
+    bdir = ctx.quarantine_dir / batch_id
+    batches = ctx.batches()
+    target = next((b for b in batches if b["batch"] == batch_id), None)
+    if not bdir.exists() or target is None:
+        return {"ok": False, "error": "批次不存在"}
+    try:
+        shutil.rmtree(bdir)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    ctx.save_batches([b for b in batches if b["batch"] != batch_id])
+    ctx.log(f"purge batch {batch_id}: {target.get('count', 0)} entries, {human(target.get('bytes', 0))}")
+    return {"ok": True, "batch": batch_id, "count": target.get("count", 0),
+            "bytes": target.get("bytes", 0)}
+
+
+def empty_quarantine(ctx: Ctx):
+    """清空整个隔离区（用户主动确认，不可恢复）。"""
+    batches = ctx.batches()
+    removed, total, errors = 0, 0, []
+    for b in list(batches):
+        r = purge_batch(ctx, b["batch"])
+        if r.get("ok"):
+            removed += 1
+            total += r.get("bytes", 0)
+        else:
+            errors.append(r.get("error"))
+    try:
+        for d in ctx.quarantine_dir.iterdir():
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        pass
+    ctx.save_batches([])
+    ctx.log(f"empty quarantine: {removed} batches, {human(total)}")
+    return {"ok": True, "removed": removed, "bytes": total, "errors": errors}
+
+
+def purge(ctx: Ctx, days=None):
+    keep_days = int(days if days is not None else ctx.config["quarantine"]["keep_days"])
+    cutoff = time.time() - keep_days * 86400
+    batches = ctx.batches()
+    removed = 0
+    removed_bytes = 0
+    keep = []
+    for b in batches:
+        bdir = ctx.quarantine_dir / b["batch"]
+        try:
+            if not bdir.exists():
+                continue
+            if bdir.stat().st_mtime > cutoff:
+                keep.append(b)
+                continue
+            removed_bytes += sum(os.path.getsize(os.path.join(dp, fn))
+                                 for dp, _, fns in os.walk(bdir) for fn in fns)
+            shutil.rmtree(bdir, ignore_errors=True)
+            removed += 1
+        except OSError:
+            keep.append(b)
+    ctx.save_batches(keep)
+    ctx.log(f"purge: removed={removed} bytes={human(removed_bytes)}")
+    return {"ok": True, "removed": removed, "bytes": removed_bytes, "keep_days": keep_days}
+
+
+# --------------------------------------------------------------------------
+# 通知 / 报告
+# --------------------------------------------------------------------------
+def notify(ctx: Ctx, title: str, msg: str):
+    if not ctx.config.get("notify", True):
+        return
+    try:
+        script = f'display notification "{msg}" with title "{title}"'
+        subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def do_scan(ctx: Ctx, dry_run=False):
+    pending = scan(ctx, dry_run=dry_run)
+    auto = pending.get("auto") or {}
+    n = len(pending.get("items", []))
+    if auto.get("count"):
+        notify(ctx, "清理助手",
+               f"自动隔离 {auto['count']} 项（{human(auto['bytes'])}）；"
+               f"另有 {n} 项待确认" if n else f"自动隔离 {auto['count']} 项（{human(auto['bytes'])}）")
+    elif n:
+        notify(ctx, "清理助手", f"有 {n} 项待确认，运行 cleaner.py review 查看")
+    return pending
+
+
+# --------------------------------------------------------------------------
+# 本地网页
+# --------------------------------------------------------------------------
+PAGE = r"""<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/png" href="/icon.png">
+<title>清理助手</title>
+<style>
+:root{
+  --bg:#f4f1eb; --panel:#fbf9f4; --card:#fffdf9; --ink:#2b2722; --ink2:#6b6257;
+  --mute:#9a9184; --line:#e7e1d5; --line2:#f0ece3;
+  --accent:#7a6244; --accent-ink:#fff; --good:#3f7a55; --warn:#a8761f; --bad:#b4452f;
+  --shadow:0 1px 2px rgba(60,45,25,.05),0 6px 18px rgba(60,45,25,.06);
+  --r:12px;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#1d1b18; --panel:#252220; --card:#2a2723; --ink:#eee9e0; --ink2:#c3bbae;
+    --mute:#8f877a; --line:#3a352f; --line2:#332f29;
+    --accent:#d8c3a0; --accent-ink:#2a241c; --shadow:0 1px 2px rgba(0,0,0,.35),0 10px 26px rgba(0,0,0,.35);
+  }
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:13.5px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
+  -webkit-font-smoothing:antialiased}
+.app{display:flex;height:100vh;overflow:hidden}
+
+/* ---------- 侧边栏 ---------- */
+.sidebar{width:218px;flex:0 0 218px;background:linear-gradient(180deg,var(--panel),var(--card));
+  border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px 12px}
+.brand{display:flex;gap:10px;align-items:center;padding:6px 8px 14px}
+.brand img{width:34px;height:34px;border-radius:9px;box-shadow:var(--shadow)}
+.brand b{display:block;font-size:14.5px;letter-spacing:.3px}
+.brand small{display:block;color:var(--mute);font-size:11px;margin-top:-2px}
+nav{display:flex;flex-direction:column;gap:3px}
+.nav-btn{display:flex;align-items:center;gap:9px;border:0;background:transparent;color:var(--ink2);
+  padding:8px 10px;border-radius:9px;font:inherit;text-align:left;cursor:pointer}
+.nav-btn:hover{background:var(--line2)}
+.nav-btn.active{background:var(--accent);color:var(--accent-ink);font-weight:600}
+.nav-btn .ico{width:18px;text-align:center;font-size:15px}
+.nav-btn .n{margin-left:auto;font-size:11px;opacity:.75;font-variant-numeric:tabular-nums}
+.sidebar-foot{margin-top:auto;padding:10px 8px 4px;border-top:1px solid var(--line2);
+  color:var(--mute);font-size:11.5px;line-height:1.7}
+.sidebar-foot b{color:var(--ink2);font-weight:600}
+
+/* ---------- 主区 ---------- */
+main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.head{padding:18px 24px 10px;display:flex;align-items:flex-end;gap:12px}
+.head h1{margin:0;font-size:19px;letter-spacing:.3px}
+.head .sub{color:var(--mute);font-size:12px;margin-left:2px}
+.head .spacer{flex:1}
+.content{flex:1;overflow-y:auto;padding:6px 24px 96px}
+.panel{display:none}.panel.on{display:block}
+
+/* 卡片 */
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  padding:11px 13px;box-shadow:var(--shadow)}
+.card .k{color:var(--mute);font-size:11.5px}
+.card .v{font-size:19px;font-weight:650;margin-top:1px;font-variant-numeric:tabular-nums}
+.card .v small{font-size:11.5px;font-weight:400;color:var(--mute);margin-left:3px}
+
+/* 提示条 */
+.notice{border:1px solid #e7d3a7;background:#fbf1dc;color:#7a5d1e;border-radius:var(--r);
+  padding:10px 13px;margin-bottom:14px;font-size:12.5px;display:none}
+.notice.show{display:block}
+.notice b{color:#5f4a19}
+.notice button{margin-left:8px}
+
+/* 分组 */
+.group{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  box-shadow:var(--shadow);margin-bottom:12px;overflow:hidden}
+.group-head{display:flex;align-items:center;gap:10px;padding:11px 14px;cursor:pointer;
+  border-bottom:1px solid var(--line2);user-select:none}
+.group-head:hover{background:var(--panel)}
+.group-head .t{font-weight:640}
+.group-head .meta{color:var(--mute);font-size:11.5px}
+.group-head .spacer{flex:1}
+.group-head .caret{color:var(--mute);transition:.2s;font-size:11px}
+.group.collapsed .caret{transform:rotate(-90deg)}
+.group.collapsed .rows{display:none}
+.rows{max-height:340px;overflow-y:auto}
+.row{display:flex;gap:11px;padding:8px 14px;border-bottom:1px solid var(--line2);
+  align-items:flex-start;cursor:default}
+.row:last-child{border-bottom:0}
+.row:hover{background:var(--panel)}
+.row .chk{margin-top:3px}
+.row .body{flex:1;min-width:0}
+.row .p{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;
+  color:var(--ink2);word-break:break-all;line-height:1.5}
+.row .why{color:var(--mute);font-size:11.5px;margin-top:1px}
+.row .sz{color:var(--ink2);font-size:11.5px;white-space:nowrap;padding-top:1px}
+.tag{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:5px;
+  background:#f0e0d8;color:var(--bad);margin-left:6px;vertical-align:1px}
+.tag.sens{background:#efe4cf;color:#7a5a25}
+.tag.sys{background:#e6e1d8;color:var(--mute)}
+.empty{color:var(--mute);text-align:center;padding:40px 0;font-size:13px}
+.expl{margin-top:3px;font-size:11.5px}
+.expl .more,.expl .more-left{color:var(--accent);cursor:pointer;border-bottom:1px dashed color-mix(in srgb,var(--accent) 45%,transparent)}
+.expl .body2{margin-top:5px;padding:8px 10px;background:var(--panel);border:1px solid var(--line2);
+  border-radius:8px;line-height:1.65;color:var(--ink2)}
+.expl .body2 b{color:var(--ink)}
+.expl .body2 .row2{margin:2px 0}
+.safety{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:5px;margin-left:6px;vertical-align:1px}
+.safety.safe{background:#e5f0e6;color:#3a7a4d}
+.safety.review{background:#f6ecd6;color:#8a6a1f}
+.safety.risky{background:#f8e2db;color:#a8513c}
+.safety.none{background:#e9e5dc;color:var(--mute)}
+.reveal{font-size:11px;color:var(--mute);cursor:pointer;margin-left:8px;border-bottom:1px dashed var(--line)}
+.reveal:hover{color:var(--accent)}
+
+/* 按钮 */
+button{font:inherit;cursor:pointer}
+.btn{border:1px solid var(--line);background:var(--card);color:var(--ink);
+  padding:6px 13px;border-radius:8px}
+.btn:hover{background:var(--panel)}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--ink2)}
+.btn.ghost:hover{background:var(--line2)}
+.btn.danger{color:var(--bad);border-color:#e5c3b8}
+.btn.danger:hover{background:#fbefe9}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.sm{padding:3px 9px;font-size:12px;border-radius:7px}
+
+/* 底部操作条 */
+.actionbar{position:fixed;left:218px;right:0;bottom:0;display:flex;gap:10px;align-items:center;
+  padding:12px 24px;background:color-mix(in srgb,var(--card) 88%,transparent);
+  backdrop-filter:blur(12px);border-top:1px solid var(--line)}
+.actionbar .sel{color:var(--mute);font-size:12.5px}
+.actionbar .spacer{flex:1}
+.actionbar.hidden{display:none}
+
+/* 卸载页 */
+.unwrap{display:grid;grid-template-columns:290px 1fr;gap:14px;min-height:0}
+.applist{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  overflow:hidden;box-shadow:var(--shadow);display:flex;flex-direction:column;max-height:calc(100vh - 150px)}
+.search{padding:9px 11px;border-bottom:1px solid var(--line2)}
+.search input{width:100%;border:1px solid var(--line);background:var(--panel);color:var(--ink);
+  border-radius:8px;padding:6px 10px;font:inherit;outline:none}
+.search input:focus{border-color:var(--accent)}
+.apps{overflow-y:auto;padding:5px}
+.app-item{display:flex;gap:9px;align-items:center;padding:7px 8px;border-radius:9px;cursor:pointer}
+.app-item:hover{background:var(--line2)}
+.app-item.on{background:var(--accent);color:var(--accent-ink)}
+.app-item.on .a-meta{color:color-mix(in srgb,var(--accent-ink) 72%,transparent)}
+.app-item .tile{width:30px;height:30px;border-radius:8px;flex:0 0 30px;display:grid;place-items:center;
+  font-weight:700;font-size:13px;color:#fff;background:linear-gradient(145deg,#b79a72,#7a6244)}
+.app-item.on .tile{background:rgba(255,255,255,.22);color:var(--accent-ink)}
+.app-item .a-body{min-width:0;flex:1}
+.app-item .a-name{font-size:12.5px;font-weight:560;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.app-item .a-meta{font-size:10.5px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.detail{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  box-shadow:var(--shadow);padding:16px;overflow-y:auto;max-height:calc(100vh - 150px)}
+.detail .dhead{display:flex;gap:12px;align-items:center;margin-bottom:4px}
+.detail .dhead .tile{width:44px;height:44px;border-radius:11px;display:grid;place-items:center;
+  font-weight:700;font-size:18px;color:#fff;background:linear-gradient(145deg,#b79a72,#7a6244)}
+.detail h2{margin:0;font-size:17px}
+.detail .dmeta{color:var(--mute);font-size:11.5px}
+.detail .warn{color:var(--warn);font-size:12px;margin:10px 0}
+.detail .lef{margin-top:12px;border-top:1px solid var(--line2);padding-top:10px}
+.detail .actions{display:flex;gap:9px;align-items:center;margin-top:14px;flex-wrap:wrap}
+.hint{color:var(--mute);font-size:11.5px}
+
+/* 确认弹层 */
+.ask{position:fixed;inset:0;background:rgba(43,37,28,.34);backdrop-filter:blur(4px);
+  display:flex;align-items:center;justify-content:center;z-index:120}
+.ask-box{width:420px;max-width:calc(100vw - 80px);background:var(--card);border-radius:14px;
+  box-shadow:0 20px 50px rgba(43,37,28,.22);padding:18px 20px 14px;animation:gpop .16s ease}
+.ask-msg{font-size:13.5px;line-height:1.8;color:var(--ink2);white-space:pre-wrap}
+.ask-btns{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+
+/* 使用指引 */
+.guide{position:fixed;inset:0;background:rgba(43,37,28,.38);backdrop-filter:blur(6px);
+  display:flex;align-items:center;justify-content:center;z-index:100}
+.guide[hidden]{display:none}
+.guide-box{width:560px;max-width:calc(100vw - 80px);background:var(--card);border-radius:18px;
+  box-shadow:0 24px 60px rgba(43,37,28,.25);overflow:hidden;animation:gpop .2s ease}
+@keyframes gpop{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+.guide-head{display:flex;align-items:center;justify-content:space-between;padding:16px 20px 0}
+.guide-head .gstep{font-size:11.5px;color:var(--mute);letter-spacing:.5px}
+.gx{border:0;background:transparent;color:var(--mute);font-size:15px;cursor:pointer;padding:4px 6px;border-radius:7px}
+.gx:hover{background:var(--line2);color:var(--ink)}
+.guide-body{padding:10px 24px 6px;min-height:228px}
+.guide-body .gicon{width:44px;height:44px;border-radius:12px;background:var(--accent-soft);
+  display:grid;place-items:center;font-size:22px;margin-bottom:12px}
+.guide-body h2{margin:0 0 8px;font-size:18px;font-weight:650;color:var(--ink)}
+.guide-body p{margin:0 0 8px;font-size:13px;line-height:1.85;color:var(--ink2)}
+.guide-body ul{margin:4px 0 0;padding-left:18px;font-size:13px;line-height:1.9;color:var(--ink2)}
+.guide-body li b{color:var(--ink)}
+.guide-body .tip{background:var(--panel);border:1px solid var(--line2);border-radius:9px;
+  padding:8px 11px;font-size:12px;color:var(--ink2);margin-top:10px;line-height:1.7}
+.guide-foot{display:flex;align-items:center;justify-content:space-between;padding:10px 20px 18px}
+.dots{display:flex;gap:6px}
+.dots i{width:7px;height:7px;border-radius:50%;background:var(--line);transition:background .15s,transform .15s}
+.dots i.on{background:var(--accent);transform:scale(1.15)}
+.gbtns{display:flex;gap:8px}
+.guide-hint{position:absolute;right:16px;bottom:14px;font-size:11.5px;color:var(--mute)}
+.side-help{display:flex;align-items:center;gap:8px;padding:8px 10px;margin:0 10px 8px;
+  border-radius:8px;font-size:12px;color:var(--mute);cursor:pointer;transition:background .12s}
+.side-help:hover{background:var(--line2);color:var(--ink)}
+/* 动效与细节 */
+.panel{animation:fadein .18s ease}
+@keyframes fadein{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+.row{transition:background .12s}
+.row:hover{background:color-mix(in srgb,var(--accent) 4%,transparent)}
+.app-item{transition:transform .12s,background .12s}
+.app-item:hover{transform:translateX(2px)}
+.tile{position:relative;overflow:hidden}
+.tile span{display:grid;place-items:center;width:100%;height:100%}
+.tile img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.skel{background:linear-gradient(90deg,var(--line2) 25%,#f7f3ea 50%,var(--line2) 75%);
+  background-size:200% 100%;animation:sh 1.2s linear infinite;border-radius:6px}
+@keyframes sh{0%{background-position:200% 0}100%{background-position:-200% 0}}
+.toast{animation:up .16s ease}
+@keyframes up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.tag.ok{background:#e5f0e6;color:#3a7a4d}
+.tag.caution{background:#f6ecd6;color:#8a6a1f}
+.tag.no{background:#f8e2db;color:#a8513c}
+.safety{display:inline-block;font-size:10.5px;padding:0 7px;border-radius:5px;vertical-align:1px}
+.safety.safe{background:#e5f0e6;color:#3a7a4d}
+.safety.caution{background:#f6ecd6;color:#8a6a1f}
+.safety.unsafe{background:#f8e2db;color:#a8513c}
+.appdesc{background:var(--panel);border:1px solid var(--line2);border-radius:10px;
+  padding:10px 12px;margin:8px 0;line-height:1.75;font-size:12.5px;color:var(--ink2)}
+.appdesc b{color:var(--ink)}
+.toolrow{display:flex;gap:8px;align-items:center;margin:0 0 10px}
+.toolrow .search{flex:0 1 260px;height:30px;padding:0 10px;border:1px solid var(--line);
+  border-radius:8px;background:var(--card);font:12.5px var(--sans);color:var(--ink);outline:none}
+.toolrow .search:focus{border-color:var(--accent)}
+.toolrow .sel{height:30px;padding:0 8px;border:1px solid var(--line);border-radius:8px;
+  background:var(--card);font:12.5px var(--sans);color:var(--ink2);outline:none}
+.toolrow .grow{flex:1}
+.btn.del{color:#a8513c;border-color:#eccfc5}
+.btn.del:hover{background:#fbeee9;border-color:#d9a99b}
+/* 存储页 */
+.storage{display:grid;grid-template-columns:260px 1fr;gap:18px;align-items:start}
+.donut-wrap{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  box-shadow:var(--shadow);padding:18px;display:flex;flex-direction:column;align-items:center;gap:6px}
+.donut{position:relative;width:190px;height:190px}
+.donut svg{transform:rotate(-90deg)}
+.donut .ctr{position:absolute;inset:0;display:grid;place-items:center;text-align:center}
+.donut .ctr b{font-size:26px;display:block;line-height:1.1}
+.donut .ctr span{font-size:11px;color:var(--mute)}
+.donut .cap{font-size:12px;color:var(--mute);margin-top:4px}
+.stbar{display:flex;height:16px;border-radius:8px;overflow:hidden;background:#e9e2d4;
+  margin:10px 0 4px;width:100%;border:1px solid var(--line2)}
+.stbar i{display:block;height:100%}
+.stcats{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  box-shadow:var(--shadow);padding:14px 16px}
+.strow{display:flex;align-items:center;gap:10px;padding:7px 2px;border-bottom:1px solid var(--line2)}
+.strow:last-child{border-bottom:0}
+.dot{width:10px;height:10px;border-radius:3px;flex:0 0 10px}
+.strow .nm{width:120px;font-size:12.5px}
+.strow .b{flex:1;height:6px;background:var(--line2);border-radius:3px;overflow:hidden}
+.strow .b i{display:block;height:100%;border-radius:3px}
+.strow .v{width:86px;text-align:right;font-size:12px;color:var(--ink2);font-variant-numeric:tabular-nums}
+.strow .pc{width:52px;text-align:right;font-size:11.5px;color:var(--mute);font-variant-numeric:tabular-nums}
+.sthead{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.sthead .t{font-weight:600;font-size:13.5px}
+/* 关于页 */
+.about{max-width:640px}
+.about .logo{width:64px;height:64px;border-radius:16px;box-shadow:var(--shadow);margin-bottom:12px}
+.about h2{margin:0 0 2px;font-size:18px}
+.about .ver{color:var(--mute);font-size:12px;margin-bottom:16px}
+.about ul{margin:0;padding-left:18px;color:var(--ink2)}
+.about li{margin:4px 0}
+.about .box{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  padding:14px 16px;box-shadow:var(--shadow);margin:12px 0}
+.about code{background:var(--line2);padding:1px 5px;border-radius:4px;font-size:11.5px}
+
+/* toast */
+#toast{position:fixed;left:50%;bottom:80px;transform:translate(-50%,10px);background:var(--ink);
+  color:var(--bg);padding:9px 16px;border-radius:9px;font-size:12.5px;opacity:0;transition:.22s;
+  pointer-events:none;z-index:50;box-shadow:var(--shadow)}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+#prog{display:none;height:3px;margin:0 24px 0;background:var(--line2);border-radius:3px;overflow:hidden}
+#prog.on{display:block}
+#prog i{display:block;height:100%;width:32%;background:var(--accent);border-radius:3px;
+  animation:indet 1.1s ease-in-out infinite}
+@keyframes indet{0%{margin-left:-32%}100%{margin-left:100%}}
+kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-bottom-width:2px;
+  border-radius:4px;padding:0 4px;background:var(--panel)}
+@media (max-width:820px){
+  .sidebar{width:64px;flex:0 0 64px}
+  .brand b,.brand small,.nav-btn span.lbl,.sidebar-foot{display:none}
+  .nav-btn{justify-content:center}
+  .actionbar{left:64px}
+  .unwrap{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand"><img src="/icon.png" alt=""><div><b>清理助手</b><small>Cleaner</small></div></div>
+    <nav>
+      <button class="nav-btn active" data-tab="clean"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M14 3l7 7"/><path d="M11.5 5.5l7 7"/><path d="M12 11l-6 6-3 3 3-7 6-2z"/><path d="M4 21l2-2"/></svg></span><span class="lbl">清理</span><span class="n" id="navClean"></span></button>
+      <button class="nav-btn" data-tab="uninstall"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg></span><span class="lbl">卸载软件</span></button>
+      <button class="nav-btn" data-tab="storage"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 7c0-1.7 4-3 9-3s9 1.3 9 3-4 3-9 3-9-1.3-9-3z"/><path d="M3 7v10c0 1.7 4 3 9 3s9-1.3 9-3V7"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/></svg></span><span class="lbl">存储</span></button>
+      <button class="nav-btn" data-tab="about"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5v.5"/></svg></span><span class="lbl">关于</span></button>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="side-help" id="btnGuide">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7"/><path d="M12 16.5v.5"/></svg>
+        使用指引
+      </div>
+      <div>隔离区：<b id="qstat">—</b></div>
+      <div>v2.4 · 全部本地运行</div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="head">
+      <h1 id="title">清理</h1>
+      <div class="sub" id="subtitle"></div>
+      <div class="spacer"></div>
+      <button class="btn sm" id="btnUndoLast" style="display:none">撤销上一批</button>
+      <button class="btn sm" id="btnRescan" style="display:none">重新扫描</button>
+      <button class="btn sm" id="btnRefreshApps" style="display:none">刷新列表</button>
+      <button class="btn sm" id="btnRefreshStorage" style="display:none">刷新存储</button>
+    </div>
+
+    <div id="prog"><i></i></div>
+
+    <div class="content">
+      <!-- ================= 清理 ================= -->
+      <div class="panel on" id="pan-clean">
+        <div class="notice" id="permBox"></div>
+        <div class="cards">
+          <div class="card"><div class="k">待确认</div><div class="v" id="sPending">—</div></div>
+          <div class="card"><div class="k">本次自动隔离</div><div class="v" id="sAuto">—</div></div>
+          <div class="card"><div class="k">隔离区</div><div class="v" id="sQuar">—</div></div>
+          <div class="card"><div class="k">扫描文件</div><div class="v" id="sFiles">—</div></div>
+        </div>
+        <div class="note" style="margin:0 0 10px">看不懂某个文件？点条目下面的 <b>「这是什么？」</b> 看解释；「在 Finder 显示」可以直接查看原件。</div>
+        <div class="toolrow">
+          <input id="cleanSearch" class="search" placeholder="搜索路径或说明…">
+          <select id="cleanSort" class="sel">
+            <option value="default">默认排序</option>
+            <option value="size">按体积</option>
+            <option value="name">按名称</option>
+          </select>
+          <button class="btn sm" id="btnExpandAll">全部展开</button>
+          <span class="grow"></span>
+          <span class="hint" id="cleanSum"></span>
+        </div>
+        <div id="groups"></div>
+        <div id="quarantine"></div>
+      </div>
+
+      <!-- ================= 卸载软件 ================= -->
+      <div class="panel" id="pan-uninstall">
+        <div class="unwrap">
+          <div class="applist">
+            <div class="search"><input id="appSearch" placeholder="搜索应用…"></div>
+            <div class="apps" id="apps"></div>
+          </div>
+          <div class="detail" id="appDetail">
+            <div class="empty">← 从左边选一个 App，查看它的残留文件</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= 存储 ================= -->
+      <div class="panel" id="pan-storage">
+        <div class="storage">
+          <div class="donut-wrap">
+            <div class="donut">
+              <svg width="190" height="190" viewBox="0 0 190 190" id="donutSvg"></svg>
+              <div class="ctr"><div><b id="stPct">—</b><span>已使用</span></div></div>
+            </div>
+            <div class="cap" id="stCap">—</div>
+            <div class="stbar" id="stBar"></div>
+            <div class="cap" id="stFree">—</div>
+          </div>
+          <div class="stcats">
+            <div class="sthead">
+              <span class="t">分类占用 <span class="hint" style="font-weight:400">（占已用空间）</span></span>
+              <div style="display:flex;gap:8px">
+                <button class="btn sm" id="btnExportStorage">导出为图片</button>
+              </div>
+            </div>
+            <div id="stRows"><div class="empty">正在统计…</div></div>
+            <div class="note" style="margin-top:10px">统计方式：系统总容量来自磁盘，分类按目录体积（du）计算；「系统与其他」= 已用 − 已知分类之和。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= 关于 ================= -->
+      <div class="panel" id="pan-about">
+        <div class="about">
+          <img class="logo" src="/icon.png" alt="">
+          <h2>清理助手</h2>
+          <div class="ver">v2.4 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="box">
+            <b>安全模型</b>
+            <ul>
+              <li>所有清理/卸载都是<b>先移到隔离区</b>（<code>~/清理隔离区/</code>），可一键撤销</li>
+              <li>隔离满 30 天后才真正删除；你也可以手动「立即清空」</li>
+              <li>敏感目录（私密资料、项目源码…）只提示，不自动动</li>
+              <li>数据库 / 密钥 / .app / 符号链接永不作为删除候选</li>
+              <li>网页服务只绑定 <code>127.0.0.1</code></li>
+            </ul>
+          </div>
+          <div class="box">
+            <b>数据位置</b>
+            <ul>
+              <li>程序：<code>~/Applications/清理助手.app</code></li>
+              <li>后端：<code>~/Library/Application Support/副产物清理助手/</code></li>
+              <li>隔离区：<code>~/清理隔离区/</code></li>
+              <li>AI 产物：<code>~/Documents/AI产物/</code></li>
+            </ul>
+          </div>
+          <div class="box">
+            <b>卸载清理助手</b>
+            <div class="hint">会把 App 和后端一起移到隔离区（不直接删），之后手动清空隔离区即可彻底移除。</div>
+            <div style="margin-top:10px"><button class="btn danger" id="btnSelfUninstall">卸载清理助手</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底部操作条（清理页） -->
+    <div class="actionbar hidden" id="actionbar">
+      <span class="sel" id="selInfo">已选 0 项</span>
+      <span class="spacer"></span>
+      <button class="btn ghost" id="btnKeep">保留所选</button>
+      <button class="btn primary" id="btnApply">清理所选</button>
+      <button class="btn" id="btnDone">完成并关闭</button>
+    </div>
+  </main>
+</div>
+<div id="toast"></div>
+
+  <!-- 使用指引 -->
+  <div class="guide" id="guide" hidden>
+    <div class="guide-box">
+      <div class="guide-head">
+        <span class="gstep" id="guideStep">1 / 5</span>
+        <button class="gx" id="guideClose" title="关闭">✕</button>
+      </div>
+      <div class="guide-body" id="guideBody"></div>
+      <div class="guide-foot">
+        <div class="dots" id="guideDots"></div>
+        <div class="gbtns">
+          <button class="btn sm" id="guideSkip">跳过</button>
+          <button class="btn sm" id="guidePrev">上一步</button>
+          <button class="btn primary" id="guideNext">下一步</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+/* ============================ 状态 ============================ */
+const S = {
+  tab: "clean",
+  scanning: false,
+  collapsed: {},     // kind -> bool
+  lastKey: null,
+  appsAt: 0,
+  cleanQ: "",
+  cleanSort: "default",
+  storage: null,
+  storageAt: 0,
+  data: null,        // /api/state
+  selectedClean: new Set(),
+  apps: null,        // /api/apps
+  selectedApp: null, // path
+  files: null,       // /api/app-files result
+  selectedLeft: new Set(),
+  autoHint: null,
+};
+
+const $ = (s, r=document) => r.querySelector(s);
+const $$ = (s, r=document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function human(n){ n = n||0; const u=["B","KB","MB","GB","TB"]; let i=0;
+  while(n>=1024 && i<u.length-1){ n/=1024; i++; } return (i? n.toFixed(n>=100?0:1) : Math.round(n)) + " " + u[i]; }
+let toastTimer;
+function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show");
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove("show"), 2600); }
+async function api(path, body){
+  const opt = body===undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  try { return await r.json(); } catch(e){ return {ok:false, error:"bad json"}; }
+}
+const KIND = {
+  duplicate:"重复文件", big_file:"大文件（旧）", archive:"旧安装包 / 压缩包",
+  screenshot:"旧截图与录屏", empty_dir:"空目录", organize:"Downloads 可归档",
+  safe:"安全项（缓存 / 临时 / .DS_Store）", ai_doc:"AI 一次性文档"
+};
+const KIND_ORDER = ["safe","ai_doc","duplicate","big_file","archive","screenshot","empty_dir","organize"];
+const KIND_META = {
+  safe:{s:"safe",t:"可直接删",what:"缓存或系统垃圾文件（.DS_Store、__pycache__、*.pyc、临时文件）。它们由系统或程序自动生成，删掉会自动重建。",advice:"放心勾选，不影响任何数据。"},
+  ai_doc:{s:"review",t:"看一眼再删",what:"AI 生成的一次性文档（报告、清单、方案、复盘等）。",advice:"扫一眼标题和日期，确认没用了再删；删了也在隔离区，可以撤销。"},
+  duplicate:{s:"review",t:"留一份即可",what:"和另一个文件内容完全相同（逐字节一致）。",advice:"保留一份就够了；看说明里「保留：…」那条，删的是多余的那份。"},
+  archive:{s:"review",t:"装完可删",what:"安装包或压缩包（.dmg/.pkg/.zip/.tar 等），一般是下载过的软件或资料。",advice:"软件装好、资料解开之后就没用了；以后要重装得重新下载。"},
+  big_file:{s:"risky",t:"先确认",what:"体积很大、很久没动过的文件。可能是虚拟机镜像、视频素材、备份、数据集。",advice:"先点「在 Finder 显示」看看是什么，再决定删不删。"},
+  screenshot:{s:"review",t:"看过可删",what:"截图或录屏文件。",advice:"记得内容、不用留证据的话就可以删。"},
+  empty_dir:{s:"safe",t:"通常可删",what:"空文件夹，里面没有文件。",advice:"删了不影响数据；如果有软件说要用这个目录，先别删。"},
+  organize:{s:"none",t:"不删，只归档",what:"Downloads 里很久没动的文件。",advice:"不会被删除，只会移动到 Downloads/归档/年-月/ 下面。"}
+};
+const LEFT_META = {
+  "应用数据":{what:"App 用来存设置、账号、数据的目录。",advice:"卸载这个 App 后一般可以删；如果打算以后重装还想保留配置，先别勾。"},
+  "缓存":{what:"App 的临时缓存，删了会自动重建。",advice:"可以删。"},
+  "偏好设置":{what:"App 的设置项（窗口位置、偏好等）。",advice:"可以删。"},
+  "日志":{what:"App 的运行日志。",advice:"可以删。"},
+  "窗口状态":{what:"上次退出时的窗口位置/状态。",advice:"可以删。"},
+  "沙盒容器":{what:"沙盒 App 的全部数据（可能包含文档、聊天记录、登录状态）。",advice:"⚠️ 谨慎：App 里还有没导出的内容时，先备份再删。"},
+  "应用脚本":{what:"App 的脚本 / 自动化数据。",advice:"可以删。"},
+  "网页存储":{what:"网页缓存和本地存储（含登录状态）。",advice:"可以删，重新登录即可。"},
+  "WebKit 数据":{what:"WebKit 网页数据缓存。",advice:"可以删。"},
+  "Cookie":{what:"Cookie（登录状态）。",advice:"可以删，之后要重新登录。"},
+  "后台启动项":{what:"开机自启 / 后台常驻的配置。",advice:"建议勾选，否则会残留一个无效启动项。"},
+  "共享容器":{what:"多个 App 共享的数据目录。",advice:"先确认没有其他 App 在用，再删。"}
+};
+function leftMeta(kind){
+  if (LEFT_META[kind]) return LEFT_META[kind];
+  if (kind.includes("系统级")) return {what:"系统级的共享文件。",advice:"需要管理员权限，清理助手不会动它。"};
+  return {what:"App 相关的数据文件。",advice:"确认不再需要这个 App 后可以删。"};
+}
+
+/* ============================ 导航 ============================ */
+function setTab(tab){
+  S.tab = tab;
+  $$(".nav-btn").forEach(b=>b.classList.toggle("active", b.dataset.tab===tab));
+  $$(".panel").forEach(p=>p.classList.remove("on"));
+  $("#pan-"+tab).classList.add("on");
+  $("#btnRescan").style.display = tab==="clean" ? "" : "none";
+  $("#btnUndoLast").style.display = (tab==="clean" && (S.data?.quarantine||[]).length) ? "" : "none";
+  $("#btnRefreshApps").style.display = tab==="uninstall" ? "" : "none";
+  $("#btnRefreshStorage").style.display = tab==="storage" ? "" : "none";
+  $("#actionbar").classList.toggle("hidden", tab!=="clean");
+  const titles = {clean:"清理", uninstall:"卸载软件", storage:"存储", about:"关于"};
+  const st = $("#subtitle"); if(st) st.style.visibility = (tab==="clean") ? "visible" : "hidden";
+  $("#title").textContent = titles[tab];
+  if(tab==="clean"){
+    if(S.booted) syncState(300);   // 每次回到清理页/隔离区都刷新一次
+    renderClean();
+  }
+  if(tab==="uninstall"){ loadApps(); }
+  if(tab==="storage"){ loadStorage(); }
+}
+$$(".nav-btn").forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
+
+/* ============================ 清理页 ============================ */
+async function loadState(){
+  const d = await api("/api/state");
+  if(d && d.generated !== undefined){
+    S.data = d;
+    setScanning(!!d.scanning);
+  }
+  renderClean();
+  if(S.data && S.data.scanning) pollScan();
+}
+let lastSyncAt = 0;
+async function syncState(minGap){
+  const now = Date.now();
+  if(now - lastSyncAt < (minGap || 700)) return;
+  lastSyncAt = now;
+  await loadState();
+}
+function setScanning(on){
+  S.scanning = on;
+  $("#prog").classList.toggle("on", on);
+  const b = $("#btnRescan");
+  b.disabled = on;
+  b.textContent = on ? "扫描中…" : "重新扫描";
+}
+let scanPollTimer = null;
+function pollScan(){
+  if(scanPollTimer || !S.scanning) return;
+  scanPollTimer = setTimeout(async ()=>{
+    scanPollTimer = null;
+    const d = await api("/api/state");
+    if(d && d.generated !== undefined){
+      S.data = d;
+      setScanning(!!d.scanning);
+      renderClean();
+    }
+    if(S.scanning) pollScan();
+    else toast("扫描完成");
+  }, 900);
+}
+async function triggerScan(){
+  if(S.scanning) return;
+  setScanning(true);
+  await api("/api/scan",{});
+  pollScan();
+}
+function renderClean(){
+  const d = S.data || {items:[]};
+  let items = d.items || [];
+  const qtext = (S.cleanQ || "").trim().toLowerCase();
+  if(qtext) items = items.filter(it => (it.path||"").toLowerCase().includes(qtext) ||
+                                       (it.reason||"").toLowerCase().includes(qtext));
+  if($("#cleanSum")){
+    $("#cleanSum").textContent = `共 ${items.length} 项 · 可回收 ${human(items.reduce((a,b)=>a+b.size,0))}`;
+  }
+  const key = `${d.generated}|${items.length}|${!!d.scanning}|${(d.quarantine||[]).length}|${qtext}|${S.cleanSort}`;
+  if(key === S.lastKey) return;
+  S.lastKey = key;
+  const auto = d.auto || {};
+  const q = d.quarantine || [];
+
+  $("#sPending").textContent = items.length;
+  $("#sAuto").innerHTML = (auto.count||0) + (auto.count? `<small>${human(auto.bytes)}</small>`:"");
+  const qBytes = q.reduce((a,b)=>a+(b.bytes||0),0);
+  $("#sQuar").innerHTML = q.length + `<small>${human(qBytes)}</small>`;
+  $("#sFiles").textContent = (d.files_scanned||0).toLocaleString();
+  $("#qstat").textContent = q.length ? `${human(qBytes)} / ${q.length} 批` : "空";
+  $("#navClean").textContent = items.length ? items.length : "";
+  { const ub = $("#btnUndoLast"); if(ub && S.tab==="clean") ub.style.display = q.length ? "" : "none"; }
+  $("#subtitle").textContent = d.generated ? `上次扫描 ${d.generated}` : "";
+  $("#subtitle").style.visibility = (S.tab==="clean") ? "visible" : "hidden";
+
+  // 权限提示
+  const denied = d.perm_denied || [];
+  const box = $("#permBox");
+  if(denied.length){
+    box.classList.add("show");
+    box.innerHTML = `<b>⚠️ 有 ${denied.length} 个目录被 macOS 隐私保护挡住</b>，桌面/文稿/下载里的内容这次没扫到。<br>
+      解决办法：系统设置 → 隐私与安全性 → 完全磁盘访问 → 把「清理助手」加进去并打开开关，再点「重新扫描」。`;
+  } else box.classList.remove("show");
+
+  // 分组
+  const groups = {};
+  for(const it of items){ (groups[it.kind] ||= []).push(it); }
+  let html = "";
+  let order = KIND_ORDER.slice();
+  if(S.cleanSort === "size"){
+    order.sort((a,b) => (groups[b]||[]).reduce((x,y)=>x+y.size,0) - (groups[a]||[]).reduce((x,y)=>x+y.size,0));
+  } else if(S.cleanSort === "name"){
+    order.sort((a,b) => String(KIND[a]||a).localeCompare(String(KIND[b]||b), "zh"));
+  }
+  for(const kind of order){
+    const list = groups[kind]; if(!list || !list.length) continue;
+    if(S.collapsed[kind] === undefined) S.collapsed[kind] = list.length > 40;
+    const collapsed = S.collapsed[kind];
+    html += `<div class="group ${collapsed?"collapsed":""}" data-kind="${kind}">
+      <div class="group-head">
+        <input type="checkbox" class="chkall" data-kind="${kind}">
+        <span class="t">${KIND[kind]||kind}</span>
+        <span class="meta">${list.length} 项 · ${human(list.reduce((a,b)=>a+b.size,0))}</span>
+        <span class="spacer"></span><span class="caret">▾</span>
+      </div><div class="rows">`;
+    if(collapsed){
+      html += `<div class="row" style="color:var(--mute)">点这里展开 ${list.length} 项</div>`;
+    } else {
+      let rows = list.slice();
+      if(S.cleanSort === "size") rows.sort((a,b)=>b.size-a.size);
+      else if(S.cleanSort === "name") rows.sort((a,b)=>String(a.path).localeCompare(String(b.path),"zh"));
+      for(const it of rows){
+        const checked = S.selectedClean.has(it.id) ? "checked" : "";
+        html += `<div class="row">
+          <input type="checkbox" class="chk" data-id="${it.id}" ${checked}>
+          <div class="body">
+            <div class="p">${esc(it.path)}${it.sensitive?'<span class="tag sens">敏感</span>':""}</div>
+            <div class="why">${esc(it.reason)}</div>
+            <div class="expl"><span class="more" data-expl="${it.id}">这是什么？能不能删？</span>
+              <span class="reveal" data-reveal="${esc(it.path)}">在 Finder 显示</span></div>
+            <div class="body2" data-box="${it.id}" hidden></div>
+          </div>
+          <div class="sz">${human(it.size)}</div>
+        </div>`;
+      }
+    }
+    html += `</div></div>`;
+  }
+  if(!items.length) html = `<div class="group"><div class="empty">🎉 没有需要清理的东西</div></div>`;
+  let qhtml = "";
+  if(q.length){
+    qhtml = `<div class="group"><div class="group-head"><span class="t">隔离区</span>
+      <span class="meta">${q.length} 批 · ${human(qBytes)} · 30 天后自动真删</span>
+      <span class="spacer"></span>
+      <button class="btn sm del" data-empty="1" title="永久删除整个隔离区">清空隔离区</button></div>
+      <div class="rows">` + q.slice().reverse().slice(0,12).map(b=>`
+        <div class="row"><div class="body">
+          <div class="p">${esc(b.batch)}</div>
+          <div class="why">${esc(b.when)} · ${b.count} 项 · ${human(b.bytes)}</div>
+        </div>
+        <button class="btn sm del" data-del="${esc(b.batch)}" title="永久删除这批">删除</button>
+        <button class="btn sm" data-undo="${esc(b.batch)}">撤销</button></div>`).join("") +
+      `</div></div>`;
+  }
+  $("#groups").innerHTML = html;
+  $("#quarantine").innerHTML = qhtml;
+  $("#groups").onclick = onCleanClick;
+  $("#quarantine").onclick = onCleanClick;
+  updateSel();
+}
+async function onCleanClick(e){
+  const dl = e.target.closest("[data-del]");
+  if(dl){
+    if(await askConfirm("永久删除这批隔离文件？\n删除后不可恢复（正常使用可以用「撤销」移回原处）。", {danger:true, ok:"永久删除"})){
+      const r = await api("/api/purge",{batch: dl.dataset.del});
+      toast(r.ok ? `已永久删除 ${r.count} 项（${human(r.bytes)}）` : "删除失败："+(r.error||""));
+      await loadState();
+    }
+    return;
+  }
+  const emp = e.target.closest("[data-empty]");
+  if(emp){
+    const n = (S.data?.quarantine||[]).length;
+    if(await askConfirm(`清空整个隔离区？\n共 ${n} 批文件会被永久删除，不可恢复。`, {danger:true, ok:"全部删除"})){
+      const r = await api("/api/purge",{all:true});
+      toast(r.ok ? `已清空隔离区（${r.removed} 批 / ${human(r.bytes)}）` : "清空失败："+(r.error||""));
+      await loadState();
+    }
+    return;
+  }
+  const exp = e.target.closest(".more");
+  if(exp){
+    const id = exp.dataset.expl;
+    const box = document.querySelector(`.body2[data-box="${id}"]`);
+    if(box){
+      const kind = (S.data.items.find(i=>i.id===id)||{}).kind || "safe";
+      const m = KIND_META[kind] || KIND_META.safe;
+      box.innerHTML = `<div class="row2"><b>它是什么：</b>${esc(m.what)}</div>
+        <div class="row2"><b>能不能删：</b><span class="safety ${m.s}">${m.t}</span></div>
+        <div class="row2"><b>建议：</b>${esc(m.advice)}</div>`;
+      box.hidden = !box.hidden;
+    }
+    return;
+  }
+  const rv = e.target.closest("[data-reveal]");
+  if(rv){ api("/api/reveal",{path: rv.dataset.reveal}); return; }
+  const undo = e.target.closest("[data-undo]");
+  if(undo){ undoBatch(undo.dataset.undo); return; }
+  const head = e.target.closest(".group-head");
+  if(head && e.target.tagName!=="INPUT"){
+    const g = head.parentElement;
+    const kind = g.dataset.kind;
+    S.collapsed[kind] = !S.collapsed[kind];
+    S.lastKey = null;
+    renderClean();
+    return;
+  }
+  const lazy = e.target.closest(".group.collapsed .rows");
+  if(lazy){
+    const g = lazy.closest(".group");
+    S.collapsed[g.dataset.kind] = false;
+    S.lastKey = null; renderClean(); return;
+  }
+  const all = e.target.closest("input.chkall");
+  if(all){
+    const kind = all.dataset.kind;
+    const rows = $$(`.group[data-kind="${kind}"] input.chk`);
+    rows.forEach(cb=>{ if(all.checked) S.selectedClean.add(cb.dataset.id); else S.selectedClean.delete(cb.dataset.id); });
+    renderClean(); return;
+  }
+  const cb = e.target.closest("input.chk");
+  if(cb){ cb.checked ? S.selectedClean.add(cb.dataset.id) : S.selectedClean.delete(cb.dataset.id); updateSel(); }
+}
+function updateSel(){
+  const n = S.selectedClean.size;
+  $("#selInfo").textContent = `已选 ${n} 项`;
+  $("#btnApply").disabled = n===0;
+  $("#btnKeep").disabled = n===0;
+}
+async function applySelected(){
+  const ids = [...S.selectedClean]; if(!ids.length) return;
+  const action = {};
+  for(const it of (S.data?.items||[])) action[it.id] = it.action;
+  const org = ids.filter(i=>action[i]==="organize");
+  const qtz = ids.filter(i=>action[i]!=="organize");
+  const out = [];
+  if(qtz.length){ const r = await api("/api/apply",{action:"quarantine",ids:qtz});
+    out.push(r.ok ? `已隔离 ${r.count} 项（${human(r.bytes)}）`
+                  : "失败（已自动回滚）："+(r.error||"")); }
+  if(org.length){ const r = await api("/api/apply",{action:"organize",ids:org});
+    out.push(r.ok ? `已归档 ${r.count} 项` : "失败："+(r.error||"")); }
+  toast(out.join("；"));
+  S.selectedClean.clear(); await loadState();
+}
+async function keepSelected(){
+  const ids=[...S.selectedClean]; if(!ids.length) return;
+  const r = await api("/api/apply",{action:"keep",ids});
+  toast(r.ok ? `已忽略 ${r.count} 项，以后不再提示` : "失败");
+  S.selectedClean.clear(); await loadState();
+}
+async function undoBatch(batch){
+  if(!await askConfirm("撤销这一批？文件会从隔离区移回原处。")) return;
+  const r = await api("/api/undo",{batch});
+  toast(r.ok ? `已恢复 ${r.restored} 项` : "失败："+(r.error||""));
+  await loadState();
+}
+async function quitApp(){
+  if(S.selectedClean.size && !await askConfirm("还有没提交的选择，直接关闭？")) return;
+  // 原生 app：直接退出 App（会同时结束后端）
+  if(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.quit){
+    window.webkit.messageHandlers.quit.postMessage({}); return;
+  }
+  await api("/api/quit",{});
+  document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;color:#9a9184;font-size:14px">
+      清理助手已关闭，可以关掉这个窗口了。</div>`;
+}
+
+/* ============================ 卸载页 ============================ */
+async function loadApps(force){
+  if(!force && S.apps && Date.now() - S.appsAt < 60000){
+    renderApps(); return;
+  }
+  $("#apps").innerHTML = Array.from({length:6},()=>`
+    <div class="app-item"><div class="tile skel" style="width:34px;height:34px;border-radius:10px"></div>
+      <div class="a-body"><div class="skel" style="width:55%;height:12px;margin-bottom:7px"></div>
+      <div class="skel" style="width:35%;height:10px"></div></div></div>`).join("");
+  const d = await api("/api/apps");
+  S.apps = (d && d.apps) || [];
+  S.appsAt = Date.now();
+  renderApps();
+  if(S.selectedApp) loadAppFiles(S.selectedApp);
+}
+function renderApps(){
+  const q = ($("#appSearch").value||"").trim().toLowerCase();
+  const list = (S.apps||[]).filter(a=>!q || a.name.toLowerCase().includes(q) || (a.bundle_id||"").toLowerCase().includes(q));
+  $("#apps").innerHTML = list.map(a=>{
+    const ds = a.desc || {};
+    const safetyTag = (ds.safety && ds.safety !== "safe")
+      ? `<span class="tag ${ds.safety==="unsafe"?"no":"caution"}">${ds.safety==="unsafe"?"不要删":"谨慎"}</span>` : "";
+    const icon = `/api/app-icon?path=${encodeURIComponent(a.path)}`;
+    return `<div class="app-item ${S.selectedApp===a.path?"on":""}" data-path="${esc(a.path)}" title="${esc(ds.what||"")}">
+      <div class="tile"><span>${esc((a.name||"?")[0])}</span><img src="${icon}" alt="" onerror="this.remove()"></div>
+      <div class="a-body">
+        <div class="a-name">${esc(a.name)} ${a.system?'<span class="tag sys">系统</span>':""} ${safetyTag}</div>
+        <div class="a-meta">${esc(a.version||"—")} · ${human(a.size)}</div>
+      </div>
+    </div>`;
+  }).join("") || `<div class="empty">没有匹配的应用</div>`;
+  $("#apps").onclick = e => {
+    const row = e.target.closest(".app-item"); if(!row) return;
+    S.selectedApp = row.dataset.path; S.selectedLeft.clear(); S.files=null;
+    renderApps(); loadAppFiles(S.selectedApp);
+  };
+}
+async function loadAppFiles(path){
+  $("#appDetail").innerHTML = `<div class="empty">正在查找残留文件…</div>`;
+  const d = await api("/api/app-files",{app:path});
+  S.files = d;
+  renderAppDetail();
+}
+function renderAppDetail(){
+  const d = S.files;
+  if(!d || !d.ok){ $("#appDetail").innerHTML = `<div class="empty">读取失败：${esc(d&&d.error||"")}</div>`; return; }
+  const app = d.app || {};
+  const left = d.leftovers || [];
+  S.selectedLeft = new Set(left.filter(i=>!i.confidence || i.confidence==="bundleid").map(i=>i.path));
+
+  const ds = app.desc || {};
+  const dsLabel = ds.safety === "safe" ? "可以删" : ds.safety === "unsafe" ? "不要删" : "谨慎删除";
+  const descCard = ds.what ? `
+    <div class="appdesc">
+      <div><b>它是什么：</b>${esc(ds.what)}</div>
+      <div><b>能不能删：</b><span class="safety ${ds.safety||"caution"}">${dsLabel}</span></div>
+      <div><b>建议：</b>${esc(ds.advice||"")}</div>
+    </div>` : "";
+
+  const warn = app.system ? `
+    <div class="notice show" style="background:#fbf1dc;border-color:#e7d3a7;color:#7a5d1e;margin:10px 0">
+      <b>⚠️ 这是 Apple 自带 App</b>：卸载需要输入 Mac 管理员密码。<br>
+      · 可以删的通常是<b>单独下载</b>的 App（GarageBand、iMovie、Pages、Numbers、Keynote…）<br>
+      · <b>不建议</b>删 Safari、系统组件类 App，可能影响系统功能<br>
+      · 删掉后先进隔离区，仍然可以撤销
+    </div>` : "";
+
+  const rows = left.map(i=>`
+    <div class="row">
+      <input type="checkbox" class="chk" data-path="${esc(i.path)}" ${(!i.confidence || i.confidence==="bundleid")?"checked":""}>
+      <div class="body">
+        <div class="p">${esc(i.path)}</div>
+        <div class="why">${esc(i.kind)} · ${esc(i.why)}${i.confidence && i.confidence!=="bundleid" ? ' <span class="tag sens">同名匹配，可能是别的程序的目录</span>' : ""}${i.admin?' <span class="tag sens">需要管理员</span>':""}</div>
+        <div class="expl"><span class="more-left" data-kind="${esc(i.kind)}">这是什么？能不能删？</span>
+          <span class="reveal" data-reveal="${esc(i.path)}">在 Finder 显示</span></div>
+        <div class="body2" hidden></div>
+      </div>
+      <div class="sz">${human(i.size)}</div>
+    </div>`).join("");
+
+  const total = (app.size||0) + left.reduce((a,b)=>a+b.size,0);
+  $("#appDetail").innerHTML = `
+    <div class="dhead"><div class="tile">${esc((app.name||"?")[0])}</div>
+      <div><h2>${esc(app.name)}</h2>
+      <div class="dmeta">${esc(app.bundle_id||"—")} · 版本 ${esc(app.version||"—")} · ${human(app.size)}${app.system?" · Apple 自带":""}</div></div></div>
+    ${descCard}
+    ${warn}
+    <div class="warn">卸载 = 把 App 和勾选的残留一起移到隔离区（可撤销），不会立刻删除。</div>
+    <div class="lef">
+      <div class="row" style="padding-left:0"><input type="checkbox" class="chk" data-path="__APP__" checked>
+        <div class="body"><div class="p">${esc(app.path)}</div><div class="why">App 本体</div></div>
+        <div class="sz">${human(app.size)}</div></div>
+      ${rows || `<div class="empty">没找到残留文件</div>`}
+    </div>
+    <div class="actions">
+      <button class="btn ${app.system?"danger":"primary"}" id="btnUninstall">${app.system?"仍然卸载（需要管理员密码）":"卸载（移到隔离区）"}</button>
+      <span class="hint">${app.system?"会移到隔离区，可撤销":"共 "+human(total)+"，可以在隔离区撤销"}</span>
+    </div>`;
+
+  $("#appDetail").onclick = e => {
+    const cb = e.target.closest("input.chk");
+    if(cb){ cb.checked ? S.selectedLeft.add(cb.dataset.path) : S.selectedLeft.delete(cb.dataset.path); return; }
+    const ml = e.target.closest(".more-left");
+    if(ml){
+      const body = ml.closest(".body").querySelector(".body2");
+      if(body){
+        const m = leftMeta(ml.dataset.kind);
+        body.innerHTML = `<div class="row2"><b>它是什么：</b>${esc(m.what)}</div>
+          <div class="row2"><b>建议：</b>${esc(m.advice)}</div>`;
+        body.hidden = !body.hidden;
+      }
+      return;
+    }
+    const rv = e.target.closest("[data-reveal]");
+    if(rv){ api("/api/reveal",{path: rv.dataset.reveal}); return; }
+  };
+  $("#btnUninstall").onclick = doUninstall;
+}
+
+async function doUninstall(){
+  const app = S.files?.app; if(!app) return;
+  const paths = [...S.selectedLeft].filter(p=>p!=="__APP__");
+  const extra = app.system
+    ? `\n\n⚠️ 这是 Apple 自带 App，删除后可能影响系统功能。\n需要输入管理员密码，删除后先进隔离区、仍可撤销。`
+    : "";
+  if(!await askConfirm(`确定卸载「${app.name}」？\nApp 和 ${paths.length} 项残留会移到隔离区（可撤销）。${extra}`, {danger:true, ok:"确定卸载"})) return;
+  const r = await api("/api/uninstall",{app: app.path, items: paths, include_app: true, force: !!app.system});
+  if(r.ok){
+    toast(`已卸载 ${r.app}（${r.count} 项 / ${human(r.bytes)}）—— 可在隔离区撤销`);
+    S.selectedApp = null; S.files=null; S.selectedLeft.clear();
+    await loadApps(true);
+    $("#appDetail").innerHTML = `<div class="empty">✅ 已卸载「${esc(app.name)}」，已移到隔离区。<br>
+      可在「清理」页的隔离区里撤销。</div>`;
+  } else toast("卸载失败："+(r.error||""));
+}
+
+/* ============================ 确认弹层 ============================ */
+function askConfirm(message, opts){
+  opts = opts || {};
+  return new Promise(resolve => {
+    const overlay = document.createElement("div");
+    overlay.className = "ask";
+    overlay.innerHTML = `<div class="ask-box">
+      <div class="ask-msg">${esc(message)}</div>
+      <div class="ask-btns">
+        <button class="btn sm" data-r="0">取消</button>
+        <button class="btn ${opts.danger ? "del" : "primary"}" data-r="1">${esc(opts.ok || "确定")}</button>
+      </div></div>`;
+    document.body.appendChild(overlay);
+    const done = (val) => {
+      overlay.remove();
+      document.removeEventListener("keydown", onKey);
+      resolve(val);
+    };
+    const onKey = (e) => { if(e.key === "Escape") done(false); };
+    overlay.addEventListener("click", (e) => {
+      if(e.target === overlay) return done(false);
+      const b = e.target.closest("[data-r]");
+      if(b) done(b.dataset.r === "1");
+    });
+    document.addEventListener("keydown", onKey);
+  });
+}
+
+/* ============================ 使用指引 ============================ */
+const GUIDE = [
+  {icon:"🧹", title:"欢迎使用清理助手", desc:`
+    <p>它帮你做三件事：<b>清理垃圾</b>、<b>卸载软件</b>、<b>看存储空间</b>。全部在本机运行，不联网、不上传。</p>
+    <ul>
+      <li>所有清理和卸载都是<b>先移到隔离区</b>，可以撤销</li>
+      <li>敏感目录只会提示，不会自动动</li>
+      <li>不确定的文件，每条都能点开看「这是什么」</li>
+    </ul>`},
+  {icon:"🗂", title:"清理页：勾选 → 清理", desc:`
+    <p>扫描结果按类别分组，比如「安全项」「重复文件」「大文件」「旧安装包」。</p>
+    <ul>
+      <li>每项下面有 <b>「这是什么？能不能删？」</b>，点开有解释</li>
+      <li>勾选要清的 → 点右下角「<b>清理所选</b>」</li>
+      <li>不想动它，选「保留所选」，以后不再提示</li>
+    </ul>
+    <div class="tip">顶部工具条可以搜索、按体积排序、全部展开；右上角「撤销上一批」可以反悔。隔离区里每一批也能点「删除」提前永久删除。</div>`},
+  {icon:"📦", title:"卸载软件：连残留一起清", desc:`
+    <p>左边选 App，右边列出它可能留下的所有东西：App 本体、数据、缓存、偏好设置、后台启动项…</p>
+    <ul>
+      <li>每条都写了判定原因，<b>只按 Bundle ID 匹配的默认勾选</b></li>
+      <li>「同名匹配」的会标黄、默认不勾，避免误伤别的程序</li>
+      <li>系统 App 也能卸载，会要求输入管理员密码，删完仍在隔离区可撤销</li>
+    </ul>`},
+  {icon:"💾", title:"存储页：一眼看清空间用在哪", desc:`
+    <ul>
+      <li>圆环图 + 分类列表：应用程序、资源库、图片、文稿…</li>
+      <li>「导出为图片」会生成一张存储报告图片，存到 <b>~/Documents/AI产物/</b></li>
+      <li>想清理就直接切回「清理」页</li>
+    </ul>`},
+  {icon:"🛡", title:"安全须知", desc:`
+    <ul>
+      <li><b>永不直接删除</b>：清理/卸载都先进隔离区，30 天后才真删</li>
+      <li>隔离区每一批都能「撤销」，文件会回到原位（含权限和属主）</li>
+      <li>想立刻腾空间：隔离区每批点「<b>删除</b>」，或点「<b>清空隔离区</b>」（不可恢复）</li>
+      <li>如果提示权限不足：系统设置 → 隐私与安全性 → <b>完全磁盘访问</b> → 勾选「清理助手」</li>
+      <li>有看不懂的随时点侧边栏「使用指引」再看一遍</li>
+    </ul>`}
+];
+let guideIdx = 0;
+function openGuide(idx){
+  guideIdx = idx || 0;
+  renderGuide();
+  $("#guide").hidden = false;
+}
+function closeGuide(seen){
+  $("#guide").hidden = true;
+  if(seen !== false) localStorage.setItem("cleanerGuideSeen", "1");
+}
+function renderGuide(){
+  const g = GUIDE[guideIdx];
+  $("#guideStep").textContent = `${guideIdx + 1} / ${GUIDE.length}`;
+  $("#guideBody").innerHTML = `<div class="gicon">${g.icon}</div>
+    <h2>${g.title}</h2>${g.desc}`;
+  $("#guideDots").innerHTML = GUIDE.map((_, i) =>
+    `<i class="${i===guideIdx?"on":""}"></i>`).join("");
+  $("#guidePrev").style.visibility = guideIdx === 0 ? "hidden" : "visible";
+  $("#guideNext").textContent = guideIdx === GUIDE.length - 1 ? "开始使用" : "下一步";
+}
+$("#btnGuide").onclick = () => openGuide(0);
+$("#guideClose").onclick = () => closeGuide();
+$("#guideSkip").onclick = () => closeGuide();
+$("#guidePrev").onclick = () => { if(guideIdx > 0){ guideIdx--; renderGuide(); } };
+$("#guideNext").onclick = () => {
+  if(guideIdx < GUIDE.length - 1){ guideIdx++; renderGuide(); }
+  else closeGuide();
+};
+document.addEventListener("keydown", e => {
+  if($("#guide").hidden) return;
+  if(e.key === "Escape") closeGuide();
+  if(e.key === "ArrowRight") $("#guideNext").click();
+  if(e.key === "ArrowLeft") $("#guidePrev").click();
+});
+
+/* ============================ 存储 ============================ */
+async function loadStorage(force){
+  if(!force && S.storage && Date.now() - S.storageAt < 60000){ renderStorage(); return; }
+  $("#stRows").innerHTML = `<div class="empty">正在统计磁盘…</div>`;
+  const d = await api("/api/storage");
+  if(!d || !d.ok){
+    $("#stRows").innerHTML = `<div class="empty">读取失败：${esc(d&&d.error||"")}</div>`;
+    return;
+  }
+  S.storage = d; S.storageAt = Date.now();
+  renderStorage();
+}
+function renderStorage(){
+  const d = S.storage; if(!d) return;
+  const total = d.total || 1;
+  const cats = d.categories || [];
+  const used = Math.max(d.used, 1);
+  const R = 80, C = 2 * Math.PI * R, CX = 95, CY = 95;
+  let off = 0, segs = "";
+  for(const c of cats){
+    const frac = c.bytes / used;
+    const dash = Math.max(0, frac * C);
+    segs += `<circle r="${R}" cx="${CX}" cy="${CY}" fill="none" stroke="${c.color}" stroke-width="26"
+      stroke-dasharray="${dash.toFixed(2)} ${(C-dash).toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}"
+      transform="rotate(-90 ${CX} ${CY})"/>`;
+    off += dash;
+  }
+  $("#donutSvg").innerHTML = `<circle r="${R}" cx="${CX}" cy="${CY}" fill="none" stroke="var(--line2)" stroke-width="26"/>` + segs;
+  $("#stPct").textContent = human(d.used);
+  $("#stPct").style.fontSize = "20px";
+  $("#stCap").textContent = `总容量 ${human(d.total)} · 可用 ${human(d.free)}`;
+  $("#stFree").textContent = `已用 ${d.percent}%`;
+  $("#stBar").innerHTML =
+    `<i style="width:${Math.min(100, d.percent).toFixed(2)}%;background:var(--accent)" title="已用 ${human(d.used)}"></i>` +
+    `<i style="width:${Math.max(0, 100-d.percent).toFixed(2)}%;background:var(--line2)" title="可用 ${human(d.free)}"></i>`;
+  $("#stRows").innerHTML = cats.map(c=>{
+    const pc = c.bytes / used * 100;
+    return `<div class="strow"><span class="dot" style="background:${c.color}"></span>
+      <span class="nm">${esc(c.name)}</span>
+      <span class="b"><i style="width:${pc.toFixed(1)}%;background:${c.color}"></i></span>
+      <span class="v">${human(c.bytes)}</span><span class="pc">${pc.toFixed(1)}%</span></div>`;
+  }).join("");
+}
+$("#btnRefreshStorage").onclick = () => loadStorage(true);
+$("#btnExportStorage").onclick = async () => {
+  toast("正在生成图片…");
+  const r = await api("/api/storage/export");
+  toast(r.ok ? "图片已生成，并在 Finder 里显示" : "失败：" + (r.error||""));
+};
+
+/* ============================ 关于 ============================ */
+$("#btnSelfUninstall").onclick = async () => {
+  if(!await askConfirm("卸载清理助手？\nApp 和后端会一起移到隔离区，之后清空隔离区即可彻底删除。", {danger:true, ok:"确定卸载"})) return;
+  await api("/api/self-uninstall",{});
+  document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;color:#9a9184;font-size:14px;line-height:2">
+    清理助手已卸载，App 已移到隔离区。<br>这个窗口可以关掉了。Dock 上的图标请右键移除。</div>`;
+};
+
+/* ============================ 绑定 ============================ */
+$("#btnApply").onclick = applySelected;
+$("#btnKeep").onclick = keepSelected;
+$("#btnDone").onclick = quitApp;
+$("#btnRescan").onclick = () => { toast("正在重新扫描…"); triggerScan(); };
+let cleanSearchTimer = null;
+$("#cleanSearch").oninput = () => {
+  clearTimeout(cleanSearchTimer);
+  cleanSearchTimer = setTimeout(()=>{ S.cleanQ = $("#cleanSearch").value; S.lastKey=null; renderClean(); }, 150);
+};
+$("#cleanSort").onchange = () => { S.cleanSort = $("#cleanSort").value; S.lastKey=null; renderClean(); };
+$("#btnExpandAll").onclick = () => {
+  const anyCollapsed = (S.data?.items||[]).some(it => S.collapsed[it.kind]);
+  for(const k of Object.keys(S.collapsed)) S.collapsed[k] = !anyCollapsed;
+  $("#btnExpandAll").textContent = anyCollapsed ? "全部收起" : "全部展开";
+  S.lastKey = null; renderClean();
+};
+$("#btnUndoLast").onclick = () => {
+  const q = S.data?.quarantine || [];
+  if(!q.length) return;
+  undoBatch(q[q.length-1].batch);
+};
+$("#btnRefreshApps").onclick = () => loadApps(true);
+let searchTimer = null;
+$("#appSearch").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(renderApps, 150); };
+document.addEventListener("keydown", e=>{
+  if(e.key==="Escape" && S.tab==="uninstall"){ S.selectedApp=null; S.files=null; renderApps();
+    $("#appDetail").innerHTML = `<div class="empty">← 从左边选一个 App，查看它的残留文件</div>`; }
+});
+
+/* 启动 */
+(async function(){
+  const h = (location.hash||"").replace("#","");
+  setTab(["clean","uninstall","storage","about"].includes(h) ? h : "clean");
+  await loadState();
+  S.booted = true;
+  // 上次扫描超过 60 秒就在后台自动重扫一次
+  try{
+    const g = (S.data && S.data.generated) ? new Date(S.data.generated.replace(/-/g,"/")) : null;
+    if(!S.data || !S.data.scanning){
+      if(!g || (Date.now() - g.getTime()) > 60000) triggerScan();
+    }
+  }catch(e){}
+  // 第一次打开时自动弹出使用指引
+  if(!localStorage.getItem("cleanerGuideSeen")){
+    setTimeout(()=>{ if($("#guide").hidden) openGuide(0); }, 900);
+  }
+  // 窗口重新获得焦点时刷新一次
+  window.addEventListener("focus", ()=>{ if(S.tab==="clean" && !S.scanning) syncState(700); });
+  document.addEventListener("visibilitychange", ()=>{
+    if(!document.hidden && S.tab==="clean" && !S.scanning) syncState(700);
+  });
+})();
+window.addEventListener("hashchange", ()=>{
+  const h = (location.hash||"").replace("#","");
+  if(["clean","uninstall","storage","about"].includes(h)) setTab(h);
+});
+</script>
+</body>
+</html>
+"""
+
+
+def build_page_data(ctx: Ctx):
+    pending = ctx.pending()
+    batches = ctx.batches()
+    q = []
+    for b in batches[-20:]:
+        q.append({"batch": b["batch"], "when": b["when"], "count": b.get("count", 0),
+                  "bytes": b.get("bytes", 0), "kind": b.get("kind", "")})
+    data = {"generated": pending.get("generated"),
+            "scanning": scan_running(),
+            "scan_seconds": pending.get("scan_seconds", 0),
+            "files_scanned": pending.get("files_scanned", 0),
+            "perm_denied": pending.get("perm_denied", []),
+            "auto": pending.get("auto"),
+            "items": pending.get("items", []),
+            "quarantine": q}
+    return data
+
+
+class Handler(BaseHTTPRequestHandler):
+    ctx: Ctx = None  # type: ignore
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        pass
+
+    def _local(self):
+        return self.client_address[0] in ("127.0.0.1", "::1")
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send(self, body: bytes, ctype="text/html; charset=utf-8"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        if not self._local():
+            self.send_error(403); return
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            data = json.dumps(build_page_data(self.ctx), ensure_ascii=False)
+            data = data.replace("</", "<\\/")
+            html = PAGE.replace("__DATA__", data)
+            self._send(html.encode("utf-8"))
+        elif path == "/api/app-icon":
+            from urllib.parse import parse_qs
+            target = (parse_qs(urlparse(self.path).query).get("path") or [""])[0]
+            data = app_icon_png(self.ctx, target)
+            if data:
+                self._send(data, "image/png")
+            else:
+                self.send_error(404)
+        elif path == "/icon.png":
+            icon = Path(__file__).resolve().parent / "icon.png"
+            if icon.is_file():
+                self._send(icon.read_bytes(), "image/png")
+            else:
+                self.send_error(404)
+        elif path == "/api/state":
+            self._json(build_page_data(self.ctx))
+        elif path == "/api/ping":
+            self._json({"ok": True, "app": "cleaner"})
+        elif path == "/api/storage":
+            try:
+                self._json(storage_info(self.ctx))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/storage/export":
+            try:
+                self._json({"ok": True, "path": export_storage_image(self.ctx)})
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/apps":
+            try:
+                self._json({"ok": True, "apps": list_installed_apps(self.ctx)})
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):  # noqa: N802
+        if not self._local():
+            self.send_error(403); return
+        path = urlparse(self.path).path
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            payload = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            self._json({"ok": False, "error": "bad json"}, 400); return
+        try:
+            if path == "/api/apply":
+                res = apply_items(self.ctx, payload.get("ids") or [],
+                                  payload.get("action") or "quarantine")
+            elif path == "/api/undo":
+                res = undo_batch(self.ctx, payload.get("batch"))
+            elif path == "/api/purge":
+                if payload.get("all"):
+                    res = empty_quarantine(self.ctx)
+                elif payload.get("batch"):
+                    res = purge_batch(self.ctx, payload["batch"])
+                else:
+                    res = purge(self.ctx)
+            elif path == "/api/reveal":
+                target = (payload.get("path") or "").strip()
+                if not target or not os.path.exists(target):
+                    self._json({"ok": False, "error": "路径不存在"}, 400); return
+                rp = os.path.realpath(target)
+                home = os.path.realpath(str(self.ctx.home))
+                if not (rp == home or rp.startswith(home + os.sep) or rp.startswith("/Applications/")):
+                    self._json({"ok": False, "error": "拒绝访问"}, 403); return
+                subprocess.run(["/usr/bin/open", "-R", rp], capture_output=True, timeout=10)
+                self._json({"ok": True})
+                return
+            elif path == "/api/scan":
+                started = start_scan_async(self.ctx)
+                self._json({"ok": True, "started": started, "scanning": True})
+                return
+            elif path == "/api/app-files":
+                try:
+                    self._json({"ok": True, **find_app_leftovers(payload.get("app") or "", self.ctx.home)})
+                except Exception as exc:  # noqa: BLE001
+                    self._json({"ok": False, "error": str(exc)}, 500)
+                return
+            elif path == "/api/uninstall":
+                try:
+                    res = uninstall_app(self.ctx, payload.get("app") or "",
+                                        payload.get("items") or [],
+                                        include_app=bool(payload.get("include_app", True)),
+                                        force=bool(payload.get("force", False)))
+                    self._json(res)
+                except Exception as exc:  # noqa: BLE001
+                    self._json({"ok": False, "error": str(exc)}, 500)
+                return
+            elif path == "/api/self-uninstall":
+                import threading
+                self._json({"ok": True, "msg": "正在卸载清理助手…"})
+                threading.Thread(target=self._self_uninstall, daemon=True).start()
+                return
+            elif path == "/api/quit":
+                import threading
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                self._json({"ok": True})
+                return
+            else:
+                self._json({"ok": False, "error": "not found"}, 404); return
+            self._json(res)
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.log(f"api error {path}: {exc}")
+            self._json({"ok": False, "error": str(exc)}, 500)
+
+
+def serve_review(ctx: Ctx, port=None, open_browser=True, scan_first=False):
+    port = port or int(ctx.config.get("review_port", 8890))
+    Handler.ctx = ctx
+    try:
+        recover_incomplete(ctx)
+    except Exception as exc:  # noqa: BLE001
+        ctx.log(f"recover failed: {exc}")
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+    parent_pid = None
+    try:
+        if os.environ.get("CLEANER_PARENT_PID"):
+            parent_pid = int(os.environ["CLEANER_PARENT_PID"])
+    except ValueError:
+        parent_pid = None
+
+    def _watch_parent():
+        while True:
+            time.sleep(2)
+            if parent_pid:
+                try:
+                    os.kill(parent_pid, 0)
+                except OSError:
+                    ctx.log("父进程(清理助手)已退出，后端主动退出")
+                    os._exit(0)
+
+    if parent_pid:
+        threading.Thread(target=_watch_parent, daemon=True).start()
+    if scan_first:
+        print("后台扫描中…（页面会立即打开）")
+        start_scan_async(ctx)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"清理审核页：{url}")
+    print("（Ctrl+C 退出；确认操作在网页里点）")
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已退出")
+    finally:
+        srv.server_close()
+
+
+
+
+# --------------------------------------------------------------------------
+# App 说明 + 图标
+# --------------------------------------------------------------------------
+APP_DESC = {
+    "com.apple.garageband10": ("Apple 的音乐创作 App（GarageBand），带音色库和示例工程。",
+                               "可以删；需要时在 App Store 免费重新下载。", "safe"),
+    "com.apple.imovieapp": ("Apple 的视频剪辑 App（iMovie）。",
+                            "可以删；App Store 可免费重新下载。", "safe"),
+    "com.apple.keynote": ("Apple 的演示文稿软件（Keynote，iWork 套件之一）。",
+                          "可以删；iWork 套件可在 App Store 重新下载。", "safe"),
+    "com.apple.pages": ("Apple 的文字处理软件（Pages，iWork 套件之一）。",
+                        "可以删；iWork 套件可在 App Store 重新下载。", "safe"),
+    "com.apple.numbers": ("Apple 的表格软件（Numbers，iWork 套件之一）。",
+                          "可以删；iWork 套件可在 App Store 重新下载。", "safe"),
+    "com.apple.pixelmator": ("Pixelmator Pro 图像编辑软件（现属 Apple）。",
+                             "可以删；Mac App Store 可重新下载。", "safe"),
+    "com.apple.safari": ("macOS 自带的浏览器，属于系统组件。",
+                         "不建议删除，可能影响系统功能。", "unsafe"),
+    "com.apple.dt.xcode": ("Xcode，Apple 的开发工具，通常占用很大空间。",
+                           "不做开发可以删；以后要重装比较费时间。", "caution"),
+    "local.cleaner.app": ("就是清理助手自己。",
+                          "请在「关于」页用「卸载清理助手」。", "unsafe"),
+    "com.microsoft.word": ("Microsoft Word，文档编辑软件。",
+                           "需要看/编辑 Word 文档就保留；卸载后要重装 Office。", "caution"),
+    "com.microsoft.powerpoint": ("Microsoft PowerPoint，演示文稿软件。",
+                                 "需要做 PPT 就保留；卸载后要重装 Office。", "caution"),
+    "com.microsoft.excel": ("Microsoft Excel。需要处理表格就保留。", "卸载后要重装 Office。", "caution"),
+    "com.tencent.qq": ("腾讯 QQ 客户端。", "不用了可以卸载，聊天记录会一起清掉。", "caution"),
+}
+
+
+def app_description(bid: str, name: str = "") -> dict:
+    """返回 App 的「这是什么 / 能不能删 / 建议」。"""
+    b = (bid or "").lower()
+    n = (name or "")
+    if b in APP_DESC:
+        what, advice, safety = APP_DESC[b]
+        return {"what": what, "advice": advice, "safety": safety}
+    for prefix, (what, advice, safety) in APP_DESC.items():
+        if prefix.endswith(".*") and b.startswith(prefix[:-1]):
+            return {"what": what, "advice": advice, "safety": safety}
+    if b.startswith("com.apple."):
+        return {"what": "Apple 自带的 App 或系统组件。",
+                "advice": "先确认用不到再删；系统组件删除可能影响系统功能。",
+                "safety": "caution"}
+    if b.startswith("com.microsoft."):
+        return {"what": "Microsoft Office 组件。",
+                "advice": "还要编辑 Office 文档就保留；卸载后需重新安装。",
+                "safety": "caution"}
+    return {"what": "第三方 App。", "advice": "确认不再使用后可卸载；残留会一起移到隔离区。",
+            "safety": "safe"}
+
+
+_ICON_LOCK = threading.Lock()
+
+
+def app_icon_png(ctx: Ctx, app_path: str):
+    """把 App 的图标转成 128px PNG（带缓存）。找不到返回 None。"""
+    try:
+        app = Path(app_path).expanduser().resolve()
+        allowed = ("/Applications/", str(ctx.home / "Applications") + "/")
+        if not any(str(app).startswith(a) for a in allowed) or not app.is_dir():
+            return None
+        try:
+            mtime = app.stat().st_mtime
+        except OSError:
+            mtime = 0
+        cache_dir = ctx.state_dir / "icon_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        key = hashlib.md5(("%s|%s" % (app, mtime)).encode("utf-8")).hexdigest()[:16]
+        cached = cache_dir / (key + ".png")
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached.read_bytes()
+
+        # 找图标源文件
+        info = {}
+        try:
+            info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        except Exception:  # noqa: BLE001
+            info = {}
+        res = app / "Contents/Resources"
+        names = [info.get("CFBundleIconFile"), info.get("CFBundleIconName"),
+                 app.stem, "AppIcon", "icon"]
+        candidates = []
+        for nm in names:
+            if not nm:
+                continue
+            for suffix in ("", ".icns", ".png"):
+                p2 = res / (nm + suffix)
+                if p2.is_file():
+                    candidates.append(p2)
+            iconset = res / (nm + ".iconset")
+            if iconset.is_dir():
+                candidates.append(iconset)
+        if not candidates and res.is_dir():
+            icns = sorted(res.glob("*.icns"))
+            candidates = icns[:1]
+            if not candidates:
+                pngs = sorted(res.glob("*.png"))
+                candidates = pngs[:1]
+        if not candidates:
+            return None
+        src = candidates[0]
+        if src.is_dir():
+            pngs = sorted(src.glob("*.png"), key=lambda x: -len(x.name))
+            if not pngs:
+                return None
+            src = pngs[0]
+        with _ICON_LOCK:
+            if cached.is_file():
+                return cached.read_bytes()
+            r = subprocess.run(["/usr/bin/sips", "-s", "format", "png", "-Z", "128",
+                                str(src), "--out", str(cached)],
+                               capture_output=True, timeout=20)
+            if cached.is_file() and cached.stat().st_size > 0:
+                return cached.read_bytes()
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# --------------------------------------------------------------------------
+# 存储状况
+# --------------------------------------------------------------------------
+_STORAGE_CACHE = {"at": 0.0, "data": None}
+_STORAGE_LOCK = threading.Lock()
+STORAGE_COLORS = {
+    "应用程序": "#7a6244",
+    "文稿": "#a8834f",
+    "下载": "#c49a5f",
+    "桌面": "#d4b483",
+    "图片": "#8f9a6b",
+    "音乐": "#b06a4f",
+    "影片": "#8a6f8f",
+    "资源库与缓存": "#9b8a73",
+    "系统与其他": "#c9c2b4",
+}
+
+
+def _df_root():
+    try:
+        common = ["/bin/df", "-k", "/System/Volumes/Data"]
+        out = subprocess.run(common, capture_output=True, text=True, timeout=10).stdout
+        line = out.strip().splitlines()[-1].split()
+        total = int(line[1]) * 1024
+        used = int(line[2]) * 1024
+        free = int(line[3]) * 1024
+        return total, used, free
+    except Exception:  # noqa: BLE001
+        st = os.statvfs("/")
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        return total, total - free, free
+
+
+def storage_info(ctx: Ctx, force: bool = False) -> dict:
+    with _STORAGE_LOCK:
+        if not force and _STORAGE_CACHE["data"] and time.time() - _STORAGE_CACHE["at"] < 120:
+            return _STORAGE_CACHE["data"]
+    total, used, free = _df_root()
+    home = ctx.home
+    groups = [
+        ("应用程序", ["/Applications", str(home / "Applications")]),
+        ("文稿", [str(home / "Documents")]),
+        ("下载", [str(home / "Downloads")]),
+        ("桌面", [str(home / "Desktop")]),
+        ("图片", [str(home / "Pictures")]),
+        ("音乐", [str(home / "Music")]),
+        ("影片", [str(home / "Movies")]),
+        ("资源库与缓存", [str(home / "Library")]),
+    ]
+
+    def size_of(paths):
+        return sum(_du_size(p) for p in paths if os.path.exists(p))
+
+    cats = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        sizes = list(ex.map(size_of, [paths for _, paths in groups]))
+    known = 0
+    for (name, _paths), size in zip(groups, sizes):
+        known += size
+        cats.append({"name": name, "bytes": size, "color": STORAGE_COLORS.get(name, "#bbbbbb")})
+    other = max(0, used - known)
+    cats.append({"name": "系统与其他", "bytes": other, "color": STORAGE_COLORS["系统与其他"]})
+    cats = [c for c in cats if c["bytes"] > 0]
+    cats.sort(key=lambda c: -c["bytes"])
+    data = {"ok": True, "total": total, "used": used, "free": free,
+            "percent": round(used / total * 100, 1) if total else 0,
+            "categories": cats, "generated": now_str()}
+    with _STORAGE_LOCK:
+        _STORAGE_CACHE["at"] = time.time()
+        _STORAGE_CACHE["data"] = data
+    return data
+
+
+def storage_svg(data: dict) -> str:
+    """把存储状况画成一张 SVG 图片（可导出/打开）。"""
+    W, H = 900, 560
+    total, used, free = data["total"], data["used"], data["free"]
+    pct = data["percent"]
+    cats = data["categories"]
+    R, CX, CY = 130, 210, 250
+    circ = 2 * 3.141592653589793 * R
+    used = max(used, 1)
+    parts = []
+    offset = 0.0
+    for c in cats:
+        frac = (c["bytes"] / used) if used else 0
+        dash = max(0.0, frac * circ)
+        parts.append(
+            f'<circle r="{R}" cx="{CX}" cy="{CY}" fill="none" stroke="{c["color"]}" '
+            f'stroke-width="46" stroke-dasharray="{dash:.2f} {circ-dash:.2f}" '
+            f'stroke-dashoffset="{-offset:.2f}" transform="rotate(-90 {CX} {CY})"/>'
+        )
+        offset += dash
+    legend = []
+    y = 150
+    for c in cats:
+        p = c["bytes"] / used * 100 if used else 0
+        legend.append(
+            f'<rect x="430" y="{y-11}" width="14" height="14" rx="4" fill="{c["color"]}"/>'
+            f'<text x="454" y="{y+1}" font-size="15" fill="#2b2722">{c["name"]}</text>'
+            f'<text x="640" y="{y+1}" font-size="15" fill="#8a8278">{human(c["bytes"])}</text>'
+            f'<text x="770" y="{y+1}" font-size="15" fill="#8a8278">{p:.1f}%</text>'
+        )
+        y += 34
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#fbf9f4"/><stop offset="1" stop-color="#f1ece2"/></linearGradient></defs>
+<rect width="{W}" height="{H}" rx="24" fill="url(#bg)"/>
+<text x="40" y="56" font-size="24" font-weight="600" fill="#2b2722">电脑存储状况</text>
+<text x="40" y="82" font-size="14" fill="#8a8278">生成时间 {data["generated"]} · 本机数据，未上传</text>
+<g>{''.join(parts)}</g>
+<text x="{CX}" y="{CY-6}" text-anchor="middle" font-size="26" font-weight="700" fill="#2b2722">{human(used)}</text>
+<text x="{CX}" y="{CY+18}" text-anchor="middle" font-size="13" fill="#8a8278">已使用</text>
+<text x="40" y="430" font-size="14" fill="#2b2722">总容量 <tspan font-weight="700">{human(total)}</tspan> 　·　
+已用 <tspan font-weight="700">{human(used)}</tspan>（{pct:.1f}%）　·　 可用 <tspan font-weight="700">{human(free)}</tspan></text>
+<text x="40" y="458" font-size="12" fill="#9a9184">副产物清理助手 · 点「清理」可回收部分空间</text>
+{''.join(legend)}
+</svg>"""
+
+
+def export_storage_image(ctx: Ctx) -> str:
+    data = storage_info(ctx, force=True)
+    out_dir = ctx.home / "Documents" / "AI产物"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"存储状况-{datetime.now().strftime('%Y%m%d-%H%M%S')}.svg"
+    path.write_text(storage_svg(data), encoding="utf-8")
+    subprocess.run(["/usr/bin/open", "-R", str(path)], capture_output=True, timeout=10)
+    return str(path)
+
+
+# --------------------------------------------------------------------------
+# 应用卸载器（App Uninstaller）
+# --------------------------------------------------------------------------
+APP_DIRS = ["/Applications", str(Path.home() / "Applications")]
+SYSTEM_PREFIXES = ("com.apple.",)
+SKIP_APP_NAMES = {"Safari.app", "Utilities"}
+
+
+def _dir_size(p: Path, cap_files: int = 200000) -> int:
+    total = 0
+    n = 0
+    try:
+        if p.is_symlink() or p.is_file():
+            return p.stat().st_size
+    except OSError:
+        return 0
+    for dp, dns, fns in os.walk(p):
+        for fn in fns:
+            n += 1
+            if n > cap_files:
+                return total
+            try:
+                total += os.path.getsize(os.path.join(dp, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _last_used_ts(path: Path):
+    """读 Finder 记录的「上次使用时间」；读不到返回 None。"""
+    try:
+        r = subprocess.run(["/usr/bin/mdls", "-name", "kMDItemLastUsedDate", "-raw", str(path)],
+                           capture_output=True, text=True, timeout=5)
+        txt = (r.stdout or "").strip()
+        if not txt or txt in ("(null)", "null"):
+            return None
+        from datetime import datetime
+        return datetime.strptime(txt, "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _du_size(p) -> int:
+    """用系统 du 快速算体积（比 Python 遍历快），失败再退回 Python。"""
+    try:
+        out = subprocess.run(["/usr/bin/du", "-sk", str(p)],
+                             capture_output=True, text=True, timeout=120).stdout.strip()
+        if out:
+            return int(out.split()[0]) * 1024
+    except Exception:  # noqa: BLE001
+        pass
+    return _dir_size(Path(p))
+
+
+def _read_app_info(app: Path) -> dict:
+    info = {}
+    for name in ("Contents/Info.plist", "Contents/version.plist"):
+        f = app / name
+        if f.is_file():
+            try:
+                info.update(plistlib.loads(f.read_bytes()))
+            except Exception:  # noqa: BLE001
+                pass
+    return info
+
+
+def _app_bundle_info(app: Path) -> dict:
+    info = _read_app_info(app)
+    bid = (info.get("CFBundleIdentifier") or "").strip()
+    name = (info.get("CFBundleDisplayName") or info.get("CFBundleName")
+            or info.get("CFBundleExecutable") or app.stem).strip()
+    ver = (info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "").strip()
+    system = bid.startswith(SYSTEM_PREFIXES) or app.name in SKIP_APP_NAMES
+    desc = app_description(bid, name)
+    return {"path": str(app), "name": name, "bundle_id": bid, "version": ver,
+            "system": system, "size": _du_size(app), "desc": desc}
+
+
+_APP_SIZE_LOCK = threading.Lock()
+
+
+def list_installed_apps(ctx=None) -> list:
+    """列出 App。体积缓存按「App 包 mtime」失效，并行计算。"""
+    cache_path = (ctx.state_dir / "apps_cache.json") if ctx else None
+    cache = _load_json(cache_path, {}) if cache_path else {}
+
+    paths = []
+    seen = set()
+    for d in APP_DIRS:
+        base = Path(d)
+        if not base.is_dir():
+            continue
+        try:
+            entries = sorted(base.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for p in entries:
+            if p.suffix != ".app" or p.is_symlink() or str(p) in seen:
+                continue
+            seen.add(str(p))
+            paths.append(p)
+
+    def one(p: Path):
+        info = _app_bundle_info_fast(p)
+        mtime = 0.0
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            pass
+        c = cache.get(str(p))
+        if c and abs(c.get("mtime", 0) - mtime) < 1e-6:
+            size = c.get("size", 0)
+        else:
+            size = _du_size(p)
+            with _APP_SIZE_LOCK:
+                cache[str(p)] = {"mtime": mtime, "size": size}
+        info["size"] = size
+        return info
+
+    workers = min(8, max(2, len(paths)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        apps = list(ex.map(one, paths))
+    if cache_path:
+        _save_json(cache_path, cache)
+    apps.sort(key=lambda a: (a["system"], a["name"].lower()))
+    return apps
+
+
+def _app_bundle_info_fast(app: Path) -> dict:
+    info = _read_app_info(app)
+    bid = (info.get("CFBundleIdentifier") or "").strip()
+    name = (info.get("CFBundleDisplayName") or info.get("CFBundleName")
+            or info.get("CFBundleExecutable") or app.stem).strip()
+    ver = (info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "").strip()
+    desc = app_description(bid, name)
+    return {"path": str(app), "name": name, "bundle_id": bid, "version": ver,
+            "system": bid.startswith(SYSTEM_PREFIXES) or app.name in SKIP_APP_NAMES,
+            "size": 0, "desc": desc}
+
+
+LEFT_SCOPE = [
+    ("~/Library/Application Support", "应用数据"),
+    ("~/Library/Caches", "缓存"),
+    ("~/Library/Preferences", "偏好设置"),
+    ("~/Library/Preferences/ByHost", "偏好设置"),
+    ("~/Library/Logs", "日志"),
+    ("~/Library/Saved Application State", "窗口状态"),
+    ("~/Library/Containers", "沙盒容器"),
+    ("~/Library/Application Scripts", "应用脚本"),
+    ("~/Library/HTTPStorages", "网页存储"),
+    ("~/Library/WebKit", "WebKit 数据"),
+    ("~/Library/Cookies", "Cookie"),
+    ("~/Library/LaunchAgents", "后台启动项"),
+    ("~/Library/Group Containers", "共享容器"),
+    ("/Library/Application Support", "系统级数据（需管理员）"),
+    ("/Library/Preferences", "系统级偏好（需管理员）"),
+    ("/Library/Logs", "系统级日志（需管理员）"),
+    ("/Library/LaunchAgents", "系统级启动项（需管理员）"),
+    ("/Library/LaunchDaemons", "系统级守护进程（需管理员）"),
+]
+
+
+def find_app_leftovers(app_path: str, home=None) -> dict:
+    app = Path(app_path).expanduser().resolve()
+    if not app.name.endswith(".app") or not app.is_dir():
+        raise RuntimeError("不是一个 App：%s" % app_path)
+    info = _app_bundle_info(app)
+    bid = info.get("bundle_id") or ""
+    name = info.get("name") or app.stem
+    stem = app.stem
+    names = {name, stem}
+    if bid:
+        names.add(bid)
+
+    found = {}
+
+    def consider(p: Path, kind: str, why: str, admin: bool, confidence: str = "bundleid"):
+        try:
+            rp = p.expanduser()
+            if not rp.exists() and not rp.is_symlink():
+                return
+            key = str(rp)
+            if key in found:
+                return
+            found[key] = {"path": key, "kind": kind, "size": 0, "why": why,
+                          "admin": admin, "confidence": confidence}
+        except OSError:
+            pass
+
+    import glob as _glob
+    hbase = Path(home).expanduser() if home else Path.home()
+    for scope, kind in LEFT_SCOPE:
+        if scope.startswith("~/"):
+            base = hbase / scope[2:]
+        else:
+            base = Path(scope)
+        if not base.is_dir():
+            continue
+        admin = scope.startswith("/Library")
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        low_names = {n.lower() for n in names if n}
+        for e in entries:
+            en = e.name
+            el = en.lower()
+            match = False
+            why = ""
+            if kind in ("应用数据",) and el in low_names:
+                match, why = True, "目录名与 App 名称一致"
+            elif bid and el == bid.lower():
+                match, why = True, "名称与 Bundle ID 一致"
+            elif bid and el.startswith(bid.lower()):
+                match, why = True, "以 Bundle ID 开头"
+            elif bid and ("." + bid.lower()) in el:
+                match, why = True, "包含 Bundle ID"
+            elif bid and kind == "共享容器" and bid.lower() in el:
+                match, why = True, "共享容器里包含 Bundle ID"
+            elif kind in ("缓存", "偏好设置", "网页存储", "WebKit 数据", "Cookie") and bid:
+                if el.startswith(bid.lower()):
+                    match, why = True, "以 Bundle ID 开头"
+            elif kind == "后台启动项" and el.endswith(".plist"):
+                try:
+                    txt = e.read_text(errors="ignore")
+                except OSError:
+                    txt = ""
+                if (bid and bid in txt) or any(n and n in txt for n in names):
+                    match, why = True, "启动项里引用了这个 App"
+            if match:
+                conf = "name" if "名称一致" in why else "bundleid"
+                consider(e, kind, why, admin, conf)
+
+    # 额外的通配：缓存 / 日志 / cookie 常见变体
+    for pat, kind, why in (
+        ("Library/Caches/%s*" % (bid or "__none__"), "缓存", "缓存目录名以 Bundle ID 开头"),
+        ("Library/Cookies/%s*" % (bid or "__none__"), "Cookie", "Cookie 以 Bundle ID 开头"),
+        ("Library/HTTPStorages/%s*" % (bid or "__none__"), "网页存储", "WebStorage 以 Bundle ID 开头"),
+        ("Library/LaunchAgents/*%s*.plist" % (bid or "__none__"), "后台启动项", "启动项名含 Bundle ID"),
+        ("Library/Group Containers/*%s*" % (bid or "__none__"), "共享容器", "共享容器名含 Bundle ID"),
+    ):
+        for m in _glob.glob(str(hbase / pat)):
+            consider(Path(m), kind, why, False, "bundleid")
+
+    # 并行计算残留体积
+    if found:
+        keys = list(found)
+        workers = min(8, max(2, len(keys)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            for k, sz in zip(keys, ex.map(lambda kk: _du_size(Path(kk)), keys)):
+                found[k]["size"] = sz
+    items = sorted(found.values(), key=lambda x: (x["admin"], -x["size"]))
+    # 归类说明
+    return {"app": info, "leftovers": items,
+            "total_leftover": sum(i["size"] for i in items)}
+
+
+def uninstall_app(ctx, app_path: str, selected_paths: list, include_app: bool = True,
+                  force: bool = False):
+    app = Path(app_path).expanduser().resolve()
+    if not app.name.endswith(".app") or not app.is_dir():
+        raise RuntimeError("不是一个 App：%s" % app_path)
+    if app.resolve().parent not in [Path("/Applications").resolve(),
+                                    (ctx.home / "Applications").resolve()]:
+        raise RuntimeError("只支持卸载 /Applications 或 ~/Applications 里的 App")
+    info = _app_bundle_info(app)
+    for pat in ctx.config.get("protected_apps") or []:
+        if pat and (pat.lower() in info["bundle_id"].lower() or pat in app.name):
+            raise RuntimeError("这个 App 受保护，不能在这里卸载")
+    if app.resolve() == (ctx.home / "Applications/清理助手.app").resolve():
+        raise RuntimeError("卸载清理助手请用「关于」页的「卸载清理助手」")
+    if info["system"] and not force:
+        raise RuntimeError("这是 Apple 自带 App，需要二次确认（force）")
+
+    entries = []
+    if include_app:
+        entries.append({"path": str(app), "size": info["size"]})
+    for raw in selected_paths or []:
+        p = Path(raw).expanduser()
+        if not p.exists():
+            continue
+        # 安全检查：只允许 home 与 /Library 下、且不是 app 本身
+        if not (is_under(p, [ctx.home]) or is_under(p, [Path("/Library")])):
+            raise RuntimeError("拒绝卸载系统路径：%s" % p)
+        if p.resolve() == app:
+            continue
+        entries.append({"path": str(p), "size": _du_size(p)})
+
+    if not entries:
+        raise RuntimeError("没有选择任何要卸载的内容")
+    batch = quarantine_batch(ctx, entries, kind="uninstall",
+                             label="卸载 %s" % info["name"])
+    if batch.get("error"):
+        return {"ok": False, "error": batch["error"]}
+    return {"ok": True, "batch": batch["batch"], "app": info["name"],
+            "count": batch.get("count", 0), "bytes": batch.get("bytes", 0)}
+
+
+# --------------------------------------------------------------------------
+# launchd
+# --------------------------------------------------------------------------
+def plist_path():
+    return Path.home() / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+
+
+def install_launchd(ctx: Ctx, hour=3, minute=30):
+    p = plist_path()
+    py = sys.executable
+    script = str(Path(__file__).resolve())
+    state = ctx.state_dir
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key><array>
+    <string>{py}</string><string>{script}</string><string>scan</string>
+  </array>
+  <key>StartCalendarInterval</key><dict>
+    <key>Hour</key><integer>{hour}</integer>
+    <key>Minute</key><integer>{minute}</integer>
+  </dict>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>{state}/launchd.log</string>
+  <key>StandardErrorPath</key><string>{state}/launchd.log</string>
+</dict></plist>
+"""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(xml, encoding="utf-8")
+    uid = os.getuid()
+    for cmd in (["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
+                ["launchctl", "bootstrap", f"gui/{uid}", str(p)],
+                ["launchctl", "enable", f"gui/{uid}/{LAUNCHD_LABEL}"]):
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=15)
+        except Exception:  # noqa: BLE001
+            pass
+    return p
+
+
+def uninstall_launchd():
+    p = plist_path()
+    uid = os.getuid()
+    try:
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
+                       capture_output=True, timeout=15)
+    except Exception:  # noqa: BLE001
+        pass
+    if p.exists():
+        p.unlink()
+    return p
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def cmd_scan(ctx, args):
+    pending = do_scan(ctx, dry_run=args.dry_run)
+    auto = pending.get("auto") or {}
+    print(f"扫描完成：{pending['files_scanned']} 个文件，"
+          f"{pending['scan_seconds']}s")
+    print(f"  自动隔离：{auto.get('count', 0)} 项 / {human(auto.get('bytes', 0))}"
+          f"{'（dry-run，未动）' if args.dry_run else ''}")
+    print(f"  待确认：{len(pending['items'])} 项（运行 review 查看）")
+    kinds = {}
+    for it in pending["items"]:
+        kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
+    if kinds:
+        print("  分类：" + "  ".join(f"{k}={v}" for k, v in kinds.items()))
+    if args.dry_run:
+        print("\n前 15 项自动隔离预览：")
+        for it in (auto.get("items") or [])[:15]:
+            print(f"  - {it['path']}  ({human(it['size'])})")
+    denied = sorted(set(getattr(ctx, "perm_denied", []) or []))
+    if denied:
+        print(f"\n⚠️ 有 {len(denied)} 个目录无法访问（被 macOS 隐私保护拦住）：")
+        for d in denied[:6]:
+            print(f"   - {d}")
+        print("   要在定时任务里也扫到这些目录，需要给 /usr/bin/python3 授权「完全磁盘访问」。")
+    print(f"\n报告：{ctx.state_dir}/reports/{today_str()}.md")
+
+
+def cmd_review(ctx, args):
+    need_scan = args.rescan or not ctx.pending_file.exists()
+    serve_review(ctx, port=args.port, open_browser=not args.no_open, scan_first=need_scan)
+
+
+def cmd_apply(ctx, args):
+    ids = [s.strip() for s in (args.ids or "").split(",") if s.strip()]
+    print(json.dumps(apply_items(ctx, ids, args.action), ensure_ascii=False))
+
+
+def cmd_undo(ctx, args):
+    print(json.dumps(undo_batch(ctx, args.batch), ensure_ascii=False))
+
+
+def cmd_purge(ctx, args):
+    print(json.dumps(purge(ctx, args.days), ensure_ascii=False))
+
+
+def cmd_status(ctx, args):
+    p = ctx.pending()
+    batches = ctx.batches()
+    auto = p.get("auto") or {}
+    last = ctx._read_json(ctx.last_scan_file, {})
+    qsize = sum(b.get("bytes", 0) for b in batches)
+    print("副产物清理助手 · 状态")
+    print(f"  上次扫描：{last.get('when', '从未')}")
+    print(f"  待确认：{len(p.get('items', []))} 项")
+    print(f"  本次自动隔离：{auto.get('count', 0)} 项 / {human(auto.get('bytes', 0))}")
+    print(f"  隔离区：{len(batches)} 批 / {human(qsize)}  → {ctx.quarantine_dir}")
+    print(f"  状态目录：{ctx.state_dir}")
+    print(f"  定时任务：{'已安装 ' + str(plist_path()) if plist_path().exists() else '未安装'}")
+
+
+def cmd_doctor(ctx, args):
+    """检查定时任务能不能访问各个目录（macOS 隐私保护诊断）。"""
+    home = ctx.home
+    targets = [("家目录", home), ("桌面", home / "Desktop"), ("文稿", home / "Documents"),
+               ("下载", home / "Downloads"), ("音乐", home / "Music"),
+               ("图片", home / "Pictures"), ("影片", home / "Movies"),
+               ("Library", home / "Library")]
+    print("目录访问检查（注意：这里用的是当前终端身份；")
+    print("定时任务是 launchd 身份，权限可能更严，以定时任务日志为准）：")
+    denied = []
+    for name, p in targets:
+        if not p.exists():
+            print(f"  - {name:6s} 不存在")
+            continue
+        try:
+            with os.scandir(p) as it:
+                next(it, None)
+            print(f"  ✅ {name:6s} {p}")
+        except PermissionError:
+            denied.append(p)
+            print(f"  ❌ {name:6s} {p}  ← 被隐私保护拦住")
+        except OSError as exc:
+            print(f"  ⚠️ {name:6s} {p}  ({exc})")
+    print()
+    if denied:
+        print("要让每天 03:30 的定时任务也能扫这些目录，二选一：")
+        print("  A. 一次性授权（推荐，1 分钟）：")
+        print("     系统设置 → 隐私与安全性 → 完全磁盘访问 → 点 + → Command+Shift+G")
+        print("     输入：/Library/Developer/CommandLineTools/usr/bin/python3 → 打开并开启开关")
+        print("     授权后跑：launchctl kickstart -k gui/%d/local.cleaner.schedule" % os.getuid())
+        print("     再跑本命令确认 ❌ 消失。")
+        print("  B. 不授权：定时任务只清非保护区域；桌面/文稿/下载请手动在终端跑：")
+        print("     python3 %s scan && python3 %s review" % (app / "cleaner.py", app / "cleaner.py"))
+    else:
+        print("全部可访问：定时任务可以覆盖所有目录。")
+
+
+def cmd_install(ctx, args):
+    p = install_launchd(ctx, hour=args.hour, minute=args.minute)
+    print(f"已安装定时任务：{p}")
+    print(f"  每天 {args.hour:02d}:{args.minute:02d} 自动扫描（自动隔离安全项 + 生成待确认队列）")
+    print(f"  日志：{ctx.state_dir}/launchd.log")
+    print("  卸载：python3 cleaner.py uninstall")
+
+
+def cmd_uninstall(ctx, args):
+    p = uninstall_launchd()
+    print(f"已卸载定时任务（{p}）")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="副产物清理助手")
+    ap.add_argument("--root", action="append", help="覆盖扫描根目录（可多次，测试用）")
+    ap.add_argument("--state-dir", help="覆盖状态目录（测试用）")
+    ap.add_argument("--quarantine-dir", help="覆盖隔离区目录（测试用）")
+    ap.add_argument("--config", help="用自定义 config.json")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("scan", help="扫描并自动隔离安全项")
+    p.add_argument("--dry-run", action="store_true", help="只看不动")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("review", help="打开本地网页逐项确认")
+    p.add_argument("--port", type=int)
+    p.add_argument("--no-open", action="store_true")
+    p.add_argument("--rescan", action="store_true", help="先重新扫描")
+    p.set_defaults(func=cmd_review)
+
+    p = sub.add_parser("apply", help="命令行确认清理")
+    p.add_argument("--ids", required=True, help="如 i0001,i0003")
+    p.add_argument("--action", default="quarantine",
+                   choices=["quarantine", "organize", "keep"])
+    p.set_defaults(func=cmd_apply)
+
+    p = sub.add_parser("undo", help="撤销一批（默认最近一批）")
+    p.add_argument("--batch")
+    p.set_defaults(func=cmd_undo)
+
+    p = sub.add_parser("purge", help="删除超过保留天数的隔离内容")
+    p.add_argument("--days", type=int)
+    p.set_defaults(func=cmd_purge)
+
+    p = sub.add_parser("status", help="看状态")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("doctor", help="检查隐私权限（哪些目录扫不到）")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("install", help="安装每日定时任务")
+    p.add_argument("--hour", type=int, default=3)
+    p.add_argument("--minute", type=int, default=30)
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("uninstall", help="卸载定时任务")
+    p.set_defaults(func=cmd_uninstall)
+
+    args = ap.parse_args(argv)
+    try:
+        ctx = Ctx(args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"初始化失败：{exc}", file=sys.stderr)
+        return 2
+    try:
+        args.func(ctx, args)
+    except KeyboardInterrupt:
+        print("\n已中断")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
