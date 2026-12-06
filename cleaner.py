@@ -1655,7 +1655,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.7 · 全部本地运行</div>
+      <div>v2.7.2 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -1841,7 +1841,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.7 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.7.2 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -2481,7 +2481,7 @@ function openGuide(idx){
 }
 function closeGuide(seen){
   $("#guide").hidden = true;
-  if(seen !== false) localStorage.setItem("cleanerGuideSeen", "1");
+  if(seen !== false){ uiState.guide_seen = true; api("/api/ui-state", {guide_seen: true}); }
 }
 function renderGuide(){
   const g = GUIDE[guideIdx];
@@ -2509,7 +2509,8 @@ document.addEventListener("keydown", e => {
 });
 
 /* ============================ 整理 ============================ */
-let orgDirPath = localStorage.getItem("orgLastDir") || "", orgRule = "smart", orgPlanData = null;
+let orgDirPath = "", orgRule = "smart", orgPlanData = null;
+let uiState = {guide_seen: false, org_last_dir: ""};
 async function loadOrgBatches(){
   const d = await api("/api/organize/batches");
   if(!d || !d.ok) return;
@@ -2539,7 +2540,7 @@ async function pickOrgFolder(){
   const r = await api("/api/pick-folder", {});
   if(!r || !r.ok){ toast("没有选择文件夹"); return; }
   orgDirPath = r.dir; orgPlanData = null;
-  localStorage.setItem("orgLastDir", r.dir);
+  api("/api/ui-state", {org_last_dir: r.dir});
   $("#orgDir").textContent = r.dir;
   $("#orgPlan").innerHTML = `<div class="empty">已选择，点「预览」查看整理计划</div>`;
 }
@@ -2912,6 +2913,16 @@ document.addEventListener("keydown", e=>{
   setTab(["clean","uninstall","harness","organize","storage","about"].includes(h) ? h : "clean");
   await loadState();
   S.booted = true;
+  try{
+    const us = await api("/api/ui-state");
+    if(us && us.ok){
+      uiState = us;
+      if(us.org_last_dir && !orgDirPath){
+        orgDirPath = us.org_last_dir;
+        const el = $("#orgDir"); if(el) el.textContent = orgDirPath;
+      }
+    }
+  }catch(e){}
   // 上次扫描超过 60 秒就在后台自动重扫一次
   try{
     const g = (S.data && S.data.generated) ? new Date(S.data.generated.replace(/-/g,"/")) : null;
@@ -2921,7 +2932,7 @@ document.addEventListener("keydown", e=>{
   }catch(e){}
   if(orgDirPath){ const el = $("#orgDir"); if(el) el.textContent = orgDirPath; }
   // 第一次打开时自动弹出使用指引
-  if(!localStorage.getItem("cleanerGuideSeen")){
+  if(!uiState.guide_seen){
     setTimeout(()=>{ if($("#guide").hidden) openGuide(0); }, 900);
   }
   // 窗口重新获得焦点时刷新一次
@@ -3045,6 +3056,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/ping":
             self._json({"ok": True, "app": "cleaner",
                         "token": os.environ.get("CLEANER_TOKEN", "")})
+        elif path == "/api/ui-state":
+            try:
+                self._json(ui_state(self.ctx))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
         elif path == "/api/memsweep":
             try:
                 self._json(memsweep_status(self.ctx))
@@ -3192,6 +3208,8 @@ class Handler(BaseHTTPRequestHandler):
                     res = purge_batch(self.ctx, payload["batch"])
                 else:
                     res = purge(self.ctx)
+            elif path == "/api/ui-state":
+                res = ui_state_save(self.ctx, payload)
             elif path == "/api/memsweep/toggle":
                 res = memsweep_toggle(self.ctx, bool(payload.get("enabled")))
             elif path == "/api/memsweep/run":
@@ -3487,6 +3505,37 @@ def app_icon_png(ctx: Ctx, app_path: str):
     except Exception:  # noqa: BLE001
         return None
 
+
+
+
+# --------------------------------------------------------------------------
+# UI 状态持久化（引导已读、上次整理目录等）
+# 动态端口会让 localStorage 按 origin 隔离，所以状态必须存在后端。
+# --------------------------------------------------------------------------
+def _ui_state_path(ctx: Ctx) -> Path:
+    return ctx.state_dir / "ui_state.json"
+
+
+def ui_state(ctx: Ctx) -> dict:
+    st = _load_json(_ui_state_path(ctx), {})
+    if not isinstance(st, dict):
+        st = {}
+    out = {"guide_seen": bool(st.get("guide_seen")),
+           "org_last_dir": str(st.get("org_last_dir") or "")}
+    return {"ok": True, **out}
+
+
+def ui_state_save(ctx: Ctx, payload: dict) -> dict:
+    with ctx._lock:
+        st = _load_json(_ui_state_path(ctx), {})
+        if not isinstance(st, dict):
+            st = {}
+        if "guide_seen" in payload:
+            st["guide_seen"] = bool(payload["guide_seen"])
+        if "org_last_dir" in payload:
+            st["org_last_dir"] = str(payload["org_last_dir"] or "")
+        _save_json(_ui_state_path(ctx), st)
+    return ui_state(ctx)
 
 
 # --------------------------------------------------------------------------

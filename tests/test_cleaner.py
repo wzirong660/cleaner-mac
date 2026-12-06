@@ -604,6 +604,31 @@ class FinalFixTests(Base):
         self.assertNotIn("\n", script, "换行必须被处理")
 
 
+class UiStateTests(Base):
+    def test_默认状态(self):
+        d = m.ui_state(self.ctx)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["guide_seen"])
+        self.assertEqual(d["org_last_dir"], "")
+
+    def test_保存与持久化(self):
+        m.ui_state_save(self.ctx, {"guide_seen": True, "org_last_dir": "/tmp/x"})
+        d = m.ui_state(self.ctx)
+        self.assertTrue(d["guide_seen"])
+        self.assertEqual(d["org_last_dir"], "/tmp/x")
+        # 新的 ctx（模拟重启）仍能读到
+        ctx2 = self.make_ctx()
+        d2 = m.ui_state(ctx2)
+        self.assertTrue(d2["guide_seen"])
+
+    def test_部分更新不覆盖其他字段(self):
+        m.ui_state_save(self.ctx, {"guide_seen": True})
+        m.ui_state_save(self.ctx, {"org_last_dir": "/tmp/y"})
+        d = m.ui_state(self.ctx)
+        self.assertTrue(d["guide_seen"])
+        self.assertEqual(d["org_last_dir"], "/tmp/y")
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"
