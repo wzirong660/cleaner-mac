@@ -124,7 +124,6 @@ DEFAULT_CONFIG = {
         "~/Library/Mobile Documents",
         "~/.Trash",
         "~/清理隔离区",
-        "~/Documents/deepseek-harness/default-workspace/cleaner",
     ],
     "sensitive_prefixes": [
         "~/Documents/项目",
