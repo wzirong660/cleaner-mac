@@ -8,6 +8,7 @@
 import argparse
 import importlib.util
 import json
+import threading
 import os
 import shutil
 import sys
@@ -47,6 +48,7 @@ class Base(unittest.TestCase):
             "notify": False,
             "purge_on_scan": False,
             "ai_artifact_dir": str(self.home / "Documents/AI产物"),
+            "downloads_dir": str(self.home / "Downloads"),
             "ai_loose_dirs": [str(self.home / "Desktop"), str(self.home / "Documents")],
             "ai_md_days": 3,
             "dup_keep": "newest",
@@ -627,6 +629,109 @@ class UiStateTests(Base):
         d = m.ui_state(self.ctx)
         self.assertTrue(d["guide_seen"])
         self.assertEqual(d["org_last_dir"], "/tmp/y")
+
+
+
+class TransactionRefactorTests(Base):
+    def test_统一索引结构(self):
+        f1 = self.home / "Downloads/a.txt"
+        f2 = self.home / "Downloads/b.txt"
+        touch(f1, 10); touch(f2, 10)
+        r = m.quarantine_batch(self.ctx, [{"path": str(f1)}, {"path": str(f2)}])
+        self.assertTrue(r.get("batch"), r)
+        raw = json.loads((self.state / "batches.json").read_text())
+        self.assertIsInstance(raw, dict)
+        self.assertEqual(raw["schema"], 2)
+        row = next(x for x in raw["batches"] if x["id"] == r["batch"])
+        self.assertEqual(row["kind"], "manual")
+        self.assertTrue(Path(row["manifest"]).is_file())
+        self.assertTrue((self.state / "schema.json").is_file())
+
+    def test_整理批次进入统一索引且不能被purge(self):
+        base = self.home / "Documents/整理目标"
+        base.mkdir(parents=True)
+        (base / "a.pdf").write_text("x")
+        (base / "b.png").write_bytes(b"x")
+        r = m.organize_apply(self.ctx, str(base), "ext")
+        self.assertTrue(r.get("ok"), r)
+        rows = {x["id"]: x for x in self.ctx.batches()}
+        self.assertIn(r["batch"], rows)
+        self.assertEqual(rows[r["batch"]]["kind"], "organize")
+        self.assertFalse(m.purge_batch(self.ctx, r["batch"])["ok"], "整理批次不能按隔离区清理")
+        u = m.organize_undo(self.ctx, r["batch"])
+        self.assertTrue(u["ok"], u)
+        self.assertTrue((base / "a.pdf").exists())
+        self.assertTrue((base / "b.png").exists())
+
+    def test_旧数据迁移后仍可撤销(self):
+        f = self.home / "Downloads/legacy.txt"
+        touch(f, 10)
+        bid = "manual-legacy-20260101-000000"
+        bdir = self.quarantine / bid / "files"
+        bdir.mkdir(parents=True)
+        dst = bdir / str(f).lstrip("/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(f), str(dst))
+        manifest = {"batch": bid, "when": "2026-01-01 00:00:00", "kind": "manual",
+                    "entries": [{"src": str(f), "dst": str(dst), "size": 10, "is_dir": False}],
+                    "bytes": 10}
+        (self.quarantine / bid / "manifest.json").write_text(json.dumps(manifest))
+        (self.state / "batches.json").write_text(json.dumps(
+            [{"batch": bid, "when": manifest["when"], "kind": "manual",
+              "count": 1, "bytes": 10, "label": "旧批次"}]))
+
+        obid = "organize-legacy-20260101-000000"
+        of = self.home / "Documents/legacyorg/a.txt"
+        of.parent.mkdir(parents=True)
+        of.write_text("x")
+        odst = self.home / "Documents/legacyorg/docs/a.txt"
+        odst.parent.mkdir()
+        shutil.move(of, odst)
+        (self.state / "organize").mkdir(parents=True, exist_ok=True)
+        (self.state / "organize" / f"{obid}.json").write_text(json.dumps(
+            {"batch": obid, "when": "2026-01-01 00:00:00", "kind": "organize",
+             "entries": [{"src": str(of), "dst": str(odst), "size": 1}]}))
+        (self.state / "organize_batches.json").write_text(json.dumps(
+            [{"batch": obid, "when": "2026-01-01 00:00:00", "kind": "organize",
+              "count": 1, "bytes": 1}]))
+
+        ctx2 = self.make_ctx()
+        rows = {x["id"]: x for x in ctx2.batches()}
+        self.assertIn(bid, rows)
+        self.assertIn(obid, rows)
+        self.assertTrue((self.state / "legacy" / "organize_batches.json.migrated").is_file())
+        u = m.undo_batch(ctx2, bid)
+        self.assertTrue(u["ok"], u)
+        self.assertTrue(f.exists(), "旧隔离批次撤销后应恢复")
+        u2 = m.organize_undo(ctx2, obid)
+        self.assertTrue(u2["ok"], u2)
+        self.assertTrue(of.exists(), "旧整理批次撤销后应恢复")
+
+    def test_并发隔离撤销索引守恒(self):
+        files = []
+        for i in range(12):
+            f = self.home / "Downloads" / f"c{i}.txt"
+            touch(f, 10)
+            files.append(f)
+        errors = []
+
+        def worker(idx):
+            for _ in range(3):
+                group = files[idx * 3:(idx + 1) * 3]
+                r = m.quarantine_batch(self.ctx, [{"path": str(x)} for x in group])
+                if not r.get("batch") or r.get("error"):
+                    errors.append(r)
+                    continue
+                u = m.undo_batch(self.ctx, r["batch"])
+                if not u.get("ok"):
+                    errors.append(u)
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertFalse(errors, errors[:2])
+        self.assertEqual(self.ctx.batches(), [])
+        self.assertTrue(all(x.exists() for x in files), "并发操作后文件必须全部回位")
 
 
 class PurgeTests(Base):

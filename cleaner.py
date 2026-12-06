@@ -241,6 +241,10 @@ class Ctx:
         self.ignore_file = state / "ignore.json"
         self.last_scan_file = state / "last_scan.json"
         self.log_file = state / "cleaner.log"
+        try:
+            _tx_migrate(self)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---- 状态读写 ----
     def _read_json(self, p: Path, default):
@@ -251,8 +255,11 @@ class Ctx:
 
     def _write_json(self, p: Path, obj):
         tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(p)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
 
     def pending(self):
         return self._read_json(self.pending_file, {"generated": None, "items": [], "auto": None})
@@ -262,11 +269,11 @@ class Ctx:
             self._write_json(self.pending_file, obj)
 
     def batches(self):
-        return self._read_json(self.batches_file, [])
+        return _tx_rows(self)
 
     def save_batches(self, obj):
         with self._lock:
-            self._write_json(self.batches_file, obj)
+            _tx_save_rows(self, obj)
 
     def ignores(self):
         return self._read_json(self.ignore_file, [])
@@ -299,11 +306,15 @@ def _load_json(path: Path, default):
 
 
 def _save_json(path: Path, obj):
+    """原子写：tmp + fsync + replace（P1）。"""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
     except Exception:  # noqa: BLE001
         pass
 
@@ -768,7 +779,8 @@ def _shq(p) -> str:
 
 
 _BATCH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
-_QUARANTINE_LOCK = threading.RLock()
+_STATE_LOCK = threading.RLock()
+_QUARANTINE_LOCK = _STATE_LOCK      # 兼容旧名：事务与状态共用一把可重入锁
 _SERVER_TOKEN = None
 
 
@@ -818,55 +830,437 @@ def _rollback_quarantine(ctx: Ctx, moved):
     return unresolved
 
 
+# ==========================================================================
+# 统一事务层（P0）：Batch 索引 + commit / undo / purge / list / recover / migrate
+# 三种批次（隔离区 / 整理 / AI 归档）共用同一套语义：
+#   预检 → journal → 移动 → 清单 → 索引；失败回滚；撤销失败保留；清理只删隔离区
+# ==========================================================================
+_TX_SCHEMA = 2
+_TX_QUARANTINE_KINDS = ("manual", "auto", "ai-doc", "ai-tool", "uninstall",
+                        "self-uninstall", "recovered")
+
+
+def _tx_manifest_for(ctx: Ctx, kind: str, bid: str) -> Path:
+    if kind == "organize":
+        return ctx.state_dir / "organize" / f"{bid}.json"
+    if kind == "ai-archive":
+        return ctx.state_dir / "ai_archive" / f"{bid}.json"
+    return ctx.quarantine_dir / bid / "manifest.json"
+
+
+def _tx_cleanup_for(ctx: Ctx, kind: str, bid: str) -> Path:
+    if kind in _TX_QUARANTINE_KINDS:
+        return ctx.quarantine_dir / bid
+    return Path("")
+
+
+def _tx_norm_row(ctx: Ctx, row) -> dict:
+    if not isinstance(row, dict):
+        return {}
+    bid = str(row.get("id") or row.get("batch") or "")
+    if not bid:
+        return {}
+    kind = str(row.get("kind") or "manual")
+    out = dict(row)
+    out["id"] = bid
+    out["batch"] = bid
+    out["kind"] = kind
+    if not out.get("manifest"):
+        out["manifest"] = str(_tx_manifest_for(ctx, kind, bid))
+    if not row.get("cleanup_root"):
+        out["cleanup_root"] = str(_tx_cleanup_for(ctx, kind, bid))
+    return out
+
+
+def _tx_rows(ctx: Ctx) -> list:
+    raw = _load_json(ctx.batches_file, [])
+    if isinstance(raw, dict):
+        rows = raw.get("batches") or []
+    elif isinstance(raw, list):
+        rows = raw
+    else:
+        rows = []
+    out, seen = [], set()
+    for r in rows:
+        n = _tx_norm_row(ctx, r)
+        if n and n["id"] not in seen:
+            out.append(n)
+            seen.add(n["id"])
+    return out
+
+
+def _tx_save_rows(ctx: Ctx, rows) -> None:
+    clean, seen = [], set()
+    for r in rows:
+        n = _tx_norm_row(ctx, r)
+        if n and n["id"] not in seen:
+            clean.append(n)
+            seen.add(n["id"])
+    ctx._write_json(ctx.batches_file, {"schema": _TX_SCHEMA, "batches": clean})
+
+
+def _tx_add(ctx: Ctx, row) -> None:
+    with ctx._lock:
+        rows = [r for r in _tx_rows(ctx) if r["id"] != row.get("id")]
+        rows.append(_tx_norm_row(ctx, row))
+        _tx_save_rows(ctx, rows)
+
+
+def _tx_drop(ctx: Ctx, bid: str) -> None:
+    with ctx._lock:
+        _tx_save_rows(ctx, [r for r in _tx_rows(ctx) if r["id"] != bid])
+
+
+def _tx_find(ctx: Ctx, bid: str):
+    for r in _tx_rows(ctx):
+        if r["id"] == bid:
+            return r
+    return None
+
+
+def _tx_manifest_ok(ctx: Ctx, path: Path) -> bool:
+    return _under_dir(path, ctx.state_dir) or _under_dir(path, ctx.quarantine_dir)
+
+
+def _tx_migrate(ctx: Ctx) -> None:
+    """把 v2.7 的三套索引迁移到统一索引；幂等，旧文件备份到 state/legacy/。"""
+    with _QUARANTINE_LOCK:
+        try:
+            raw = _load_json(ctx.batches_file, None)
+            rows = _tx_rows(ctx)
+            seen = {r["id"] for r in rows}
+            legacy_dir = ctx.state_dir / "legacy"
+            for fname, kind in (("organize_batches.json", "organize"),
+                                ("ai_batches.json", "ai-archive")):
+                side = ctx.state_dir / fname
+                data = _load_json(side, None)
+                if isinstance(data, list):
+                    for r in data:
+                        bid = str(r.get("batch") or r.get("id") or "")
+                        if not bid or bid in seen:
+                            continue
+                        rows.append({"id": bid, "batch": bid, "kind": kind,
+                                     "when": r.get("when", ""), "label": r.get("label", ""),
+                                     "count": r.get("count", 0), "bytes": r.get("bytes", 0),
+                                     "dir": r.get("dir", "")})
+                        seen.add(bid)
+                    try:
+                        legacy_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(side), str(legacy_dir / (fname + ".migrated")))
+                    except OSError:
+                        pass
+            if isinstance(raw, list):
+                try:
+                    shutil.copyfile(ctx.batches_file, ctx.state_dir / "batches.legacy.json")
+                except OSError:
+                    pass
+            _tx_save_rows(ctx, rows)
+            schema_file = ctx.state_dir / "schema.json"
+            _save_json(schema_file, {"schema": _TX_SCHEMA, "app": "cleaner",
+                                     "migrated": now_str()})
+        except Exception:
+            pass
+
+
+def tx_commit(ctx: Ctx, kind: str, bid: str, moves, manifest_path, *, label: str = "",
+              cleanup_root=None, journal_path=None, admin_ok: bool = True,
+              extra=None) -> dict:
+    """统一提交：moves=[{src,dst}]（dst 由调用方算好）。返回旧接口兼容的 dict。"""
+    with _QUARANTINE_LOCK:
+        manifest_path = Path(manifest_path)
+        if journal_path is None:
+            journal_path = manifest_path.with_name("journal.json")
+        journal_path = Path(journal_path)
+        if manifest_path.exists():
+            return {"ok": False, "batch": bid, "error": "批次已存在", "count": 0, "bytes": 0}
+        planned, valid = [], []
+        for mv in moves or []:
+            try:
+                src = Path(mv["src"])
+                dst = Path(mv["dst"])
+                st = src.stat()
+                mv2 = dict(mv)
+                mv2.update({"src": src, "dst": dst, "is_dir": src.is_dir(),
+                            "uid": st.st_uid, "gid": st.st_gid})
+                if mv2.get("size") is None:
+                    mv2["size"] = st.st_size if src.is_file() else _du_size(src)
+                valid.append(mv2)
+                planned.append({"src": str(src), "dst": str(dst)})
+            except OSError as exc:
+                planned.append({"src": str(mv.get("src")), "error": str(exc)})
+        if not valid:
+            return {"ok": False, "batch": bid, "error": "没有任何可移动的条目",
+                    "count": 0, "bytes": 0}
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        journal_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_json(journal_path, {"batch": bid, "id": bid, "when": now_str(),
+                                  "kind": kind, "label": label, "planned": planned})
+        moved, admin_pending, failed = [], [], []
+        for m in valid:
+            try:
+                m["dst"].parent.mkdir(parents=True, exist_ok=True)
+                if m["dst"].exists():
+                    raise FileExistsError(str(m["dst"]))
+                shutil.move(str(m["src"]), str(m["dst"]))
+                moved.append(m)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if admin_ok:
+                    admin_pending.append(m)
+                else:
+                    failed.append((m, "需要管理员权限"))
+            except Exception as exc:  # noqa: BLE001
+                failed.append((m, str(exc)))
+        if admin_pending:
+            lines = []
+            for m in admin_pending:
+                lines.append("mkdir -p " + _shq(m["dst"].parent))
+                lines.append("mv " + _shq(m["src"]) + " " + _shq(m["dst"]) + " || exit 1")
+            lines.append("chown -R %d:%d %s" % (os.getuid(), os.getgid(),
+                                                _shq(manifest_path.parent)))
+            ok, err = _run_admin(" && ".join(lines))
+            for m in admin_pending:
+                if ok and m["dst"].exists() and not m["src"].exists():
+                    m["admin"] = True
+                    moved.append(m)
+                else:
+                    failed.append((m, err or "需要管理员权限"))
+        if failed:
+            unresolved = _rollback_quarantine(ctx, moved)
+            entries = []
+            for m in moved:
+                still = any(m is u for u in unresolved)
+                e = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
+                     "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"],
+                     "rolled_back": not still, "still_quarantined": still}
+                if m.get("admin"):
+                    e["admin"] = True
+                entries.append(e)
+            now = now_str()
+            manifest = {"batch": bid, "id": bid, "when": now, "kind": kind, "label": label,
+                        "entries": entries,
+                        "errors": [f"{m['src']}：{e}" for m, e in failed[:10]],
+                        "partial": bool(unresolved), "rolled_back": not unresolved,
+                        "bytes": sum(m["size"] for m in unresolved)}
+            _save_json(manifest_path, manifest)
+            try:
+                journal_path.unlink()
+            except FileNotFoundError:
+                pass
+            if unresolved:
+                row = {"id": bid, "batch": bid, "kind": kind, "when": now,
+                       "label": (label + "（部分回滚）").strip(),
+                       "count": len(unresolved), "bytes": manifest["bytes"],
+                       "manifest": str(manifest_path),
+                       "cleanup_root": str(cleanup_root or "")}
+                row.update(extra or {})
+                _tx_add(ctx, row)
+                return {"ok": False, "batch": bid, "partial": True, "rolled_back": False,
+                        "count": len(unresolved), "bytes": manifest["bytes"],
+                        "error": "；".join(manifest["errors"][:5])}
+            try:
+                shutil.rmtree(manifest_path.parent, ignore_errors=True) if cleanup_root \
+                    and Path(cleanup_root) == manifest_path.parent else manifest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"ok": False, "batch": bid, "rolled_back": True, "count": 0, "bytes": 0,
+                    "error": "；".join(manifest["errors"][:5])}
+        total = sum(m["size"] for m in moved)
+        entries = []
+        for m in moved:
+            e = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
+                 "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"]}
+            if m.get("admin"):
+                e["admin"] = True
+            entries.append(e)
+        now = now_str()
+        manifest = {"batch": bid, "id": bid, "when": now, "kind": kind, "label": label,
+                    "entries": entries, "bytes": total}
+        _save_json(manifest_path, manifest)
+        try:
+            journal_path.unlink()
+        except FileNotFoundError:
+            pass
+        row = {"id": bid, "batch": bid, "kind": kind, "when": now, "label": label,
+               "count": len(moved), "bytes": total, "manifest": str(manifest_path),
+               "cleanup_root": str(cleanup_root or "")}
+        row.update(extra or {})
+        _tx_add(ctx, row)
+        ctx.log(f"tx {kind} {bid}: {len(moved)} entries, {human(total)}")
+        return {"ok": True, "batch": bid, "id": bid, "count": len(moved),
+                "bytes": total, "when": now, "kind": kind, "label": label}
+
+
+def tx_undo(ctx: Ctx, bid: str) -> dict:
+    with _QUARANTINE_LOCK:
+        if not _batch_id_ok(bid):
+            return {"ok": False, "error": "非法批次号"}
+        row = _tx_find(ctx, bid)
+        if row is None:
+            return {"ok": False, "error": "批次不存在"}
+        mf = Path(row["manifest"])
+        if not _tx_manifest_ok(ctx, mf):
+            return {"ok": False, "error": "非法批次路径"}
+        if not mf.is_file():
+            return {"ok": False, "error": "找不到批次清单"}
+        manifest = _load_json(mf, {}) or {}
+        restored = failed = 0
+        failures = []
+        admin_entries = []
+        parents = set()
+        for e in manifest.get("entries") or []:
+            if "error" in e and not e.get("still_quarantined"):
+                continue
+            src, dst = Path(e.get("src", "")), Path(e.get("dst", ""))
+            if not dst.exists():
+                continue
+            if e.get("admin"):
+                admin_entries.append(e)
+                continue
+            parents.add(dst.parent)
+            try:
+                if src.exists():
+                    src = src.with_name(src.name + f".restored-{int(time.time())}")
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst), str(src))
+                restored += 1
+            except OSError as exc:
+                failed += 1
+                failures.append(f"{dst}：{exc}")
+        if admin_entries:
+            lines = []
+            for e in admin_entries:
+                src = Path(e["src"])
+                lines.append("mkdir -p " + _shq(src.parent))
+                lines.append("mv " + _shq(e["dst"]) + " " + _shq(src) + " || exit 1")
+                if e.get("uid") is not None:
+                    lines.append("chown -R %d:%d %s" % (int(e["uid"]), int(e.get("gid", 0)),
+                                                        _shq(src)))
+            ok, err = _run_admin(" && ".join(lines))
+            for e in admin_entries:
+                if ok and Path(e["src"]).exists() and not Path(e["dst"]).exists():
+                    restored += 1
+                else:
+                    failed += 1
+                    failures.append(f"{e['dst']}：{err or '管理员操作失败'}")
+        if failed:
+            manifest["last_undo"] = {"when": now_str(), "restored": restored,
+                                     "failed": failed, "failures": failures[:10]}
+            _save_json(mf, manifest)
+            ctx.log(f"tx undo {bid} PARTIAL: restored={restored} failed={failed}")
+            return {"ok": False, "restored": restored, "failed": failed,
+                    "error": "部分文件没能恢复，批次已保留（可再试一次）；" + "；".join(failures[:3])}
+        kind = row.get("kind") or "manual"
+        if kind in ("organize", "ai-archive"):
+            for d in sorted(parents, key=lambda x: len(x.parts), reverse=True):
+                try:
+                    cur = d
+                    while cur.is_dir() and not any(cur.iterdir()):
+                        cur.rmdir()
+                        cur = cur.parent
+                except OSError:
+                    break
+            try:
+                mf.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            cr = Path(row.get("cleanup_root") or (ctx.quarantine_dir / bid))
+            if _under_dir(cr, ctx.quarantine_dir):
+                shutil.rmtree(cr, ignore_errors=True)
+            else:
+                try:
+                    mf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        _tx_drop(ctx, bid)
+        ctx.log(f"tx undo {bid}: restored={restored}")
+        return {"ok": True, "restored": restored, "failed": 0}
+
+
+def tx_purge(ctx: Ctx, bid: str) -> dict:
+    with _QUARANTINE_LOCK:
+        if not _batch_id_ok(bid):
+            return {"ok": False, "error": "非法批次号"}
+        row = _tx_find(ctx, bid)
+        if row is None:
+            return {"ok": False, "error": "批次不存在"}
+        if (row.get("kind") or "manual") not in _TX_QUARANTINE_KINDS:
+            return {"ok": False, "error": "只能清理隔离区批次"}
+        cr = Path(row.get("cleanup_root") or (ctx.quarantine_dir / bid))
+        if not _under_dir(cr, ctx.quarantine_dir):
+            return {"ok": False, "error": "非法批次路径"}
+        try:
+            if cr.exists():
+                shutil.rmtree(cr)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        _tx_drop(ctx, bid)
+        ctx.log(f"tx purge {bid}: {row.get('count', 0)} entries")
+        return {"ok": True, "batch": bid, "count": row.get("count", 0),
+                "bytes": row.get("bytes", 0)}
+
+
+def tx_list(ctx: Ctx, kind=None) -> list:
+    return [r for r in _tx_rows(ctx) if not kind or r.get("kind") == kind]
+
+
 def recover_incomplete(ctx: Ctx) -> int:
-    """启动时检查隔离区里「有 journal 没 manifest」的批次（上次崩溃留下的），补成可撤销批次。"""
+    """启动时把「有 journal、没 manifest」的批次补成可撤销批次（隔离区）。"""
     if not ctx.quarantine_dir.is_dir():
         return 0
     recovered = 0
-    try:
-        dirs = [d for d in ctx.quarantine_dir.iterdir() if d.is_dir()]
-    except OSError:
-        return 0
-    for d in dirs:
-        jf, mf = d / "journal.json", d / "manifest.json"
-        if not jf.is_file() or mf.is_file():
-            continue
+    with _QUARANTINE_LOCK:
         try:
-            j = json.loads(jf.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            jf.unlink(missing_ok=True)
-            continue
-        entries = []
-        for pl in j.get("planned", []):
-            src, dst = Path(pl.get("src", "")), Path(pl.get("dst", ""))
+            dirs = [d for d in ctx.quarantine_dir.iterdir() if d.is_dir()]
+        except OSError:
+            return 0
+        for d in dirs:
+            jf, mf = d / "journal.json", d / "manifest.json"
+            if not jf.is_file() or mf.is_file():
+                continue
             try:
-                if dst.exists():
-                    e = {"src": str(src), "dst": str(dst),
-                         "size": _du_size(dst) if dst.is_dir() else dst.stat().st_size,
-                         "is_dir": dst.is_dir()}
-                    if src.exists():
-                        e["note"] = "原位置也有同名文件（跨卷移动中途崩溃的典型形态）"
-                    entries.append(e)
+                j = json.loads(jf.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                try:
+                    jf.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            entries = []
+            for pl in j.get("planned", []):
+                src, dst = Path(pl.get("src", "")), Path(pl.get("dst", ""))
+                try:
+                    if dst.exists():
+                        e = {"src": str(src), "dst": str(dst),
+                             "size": _du_size(dst) if dst.is_dir() else dst.stat().st_size,
+                             "is_dir": dst.is_dir()}
+                        if src.exists():
+                            e["note"] = "原位置也有同名文件（跨卷移动中途崩溃的典型形态）"
+                        entries.append(e)
+                except OSError:
+                    pass
+            bid = j.get("batch") or j.get("id") or d.name
+            manifest = {"batch": bid, "id": bid, "when": j.get("when", now_str()),
+                        "kind": "recovered", "label": (j.get("label") or "") + "（崩溃恢复）",
+                        "entries": entries, "bytes": sum(e["size"] for e in entries)}
+            _save_json(mf, manifest)
+            try:
+                jf.unlink(missing_ok=True)
             except OSError:
                 pass
-        manifest = {"batch": j.get("batch", d.name), "when": j.get("when", now_str()),
-                    "kind": "recovered", "label": (j.get("label") or "") + "（崩溃恢复）",
-                    "entries": entries, "bytes": sum(e["size"] for e in entries)}
-        mf.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-        jf.unlink(missing_ok=True)
-        batches = ctx.batches()
-        batches.append({"batch": manifest["batch"], "when": manifest["when"], "kind": "recovered",
-                        "count": len(entries), "bytes": manifest["bytes"],
-                        "label": manifest["label"]})
-        ctx.save_batches(batches)
-        recovered += 1
-        ctx.log(f"recovered crashed batch {manifest['batch']} ({len(entries)} entries)")
+            _tx_add(ctx, {"id": bid, "batch": bid, "kind": "recovered",
+                          "when": manifest["when"], "label": manifest["label"],
+                          "count": len(entries), "bytes": manifest["bytes"],
+                          "manifest": str(mf), "cleanup_root": str(d)})
+            recovered += 1
+            ctx.log(f"recovered crashed batch {bid} ({len(entries)} entries)")
     return recovered
 
 
 def quarantine_batch(ctx: Ctx, entries, kind="manual", label=""):
-    """事务化把 entries 移进隔离区：预检 → 移动 → 失败整批回滚；崩溃可恢复。
-    安全要点：批次号唯一（uuid）、全局隔离锁串行化、回滚失败的文件必须留在可撤销批次里。"""
+    """事务化隔离：预检 → journal → 移动 → 清单 → 统一索引；失败整批回滚。"""
     with _QUARANTINE_LOCK:
         bid = ""
         bdir = None
@@ -875,134 +1269,46 @@ def quarantine_batch(ctx: Ctx, entries, kind="manual", label=""):
             cand = _batch_id(kind)
             cand_dir = ctx.quarantine_dir / cand / "files"
             try:
-                cand_dir.mkdir(parents=True, exist_ok=False)   # 冲突必须硬失败，不能复用目录
+                cand_dir.mkdir(parents=True, exist_ok=False)
             except FileExistsError:
                 continue
             bid, bdir, files_dir = cand, cand_dir.parent, cand_dir
             break
         if files_dir is None:
-            return {"batch": "", "error": "无法创建隔离批次目录", "count": 0, "bytes": 0}
-
-        journal = {"batch": bid, "when": now_str(), "kind": kind, "label": label, "planned": []}
-        manifest = {"batch": bid, "when": journal["when"], "kind": kind, "label": label,
-                    "entries": []}
-
-        valid = []
+            return {"batch": "", "error": "无法创建隔离批次目录（连续 3 次批次号冲突）",
+                    "count": 0, "bytes": 0}
+        moves = []
         for e in entries:
             raw = e["path"] if isinstance(e, dict) else e
             try:
                 src = Path(raw).expanduser()
-                try:
-                    src = src.resolve()
-                except OSError:
-                    pass
+                src = src.resolve()
                 if src.is_symlink() or not src.exists():
-                    manifest["entries"].append({"src": str(src), "error": "不存在或无法移动"})
                     continue
                 rel = str(src).lstrip(os.sep)
                 dst = files_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists():
-                    dst = dst.with_name(dst.name + f".{int(time.time()*1000)%100000}")
-                st = src.stat()
-                size = _du_size(src) if src.is_dir() else st.st_size
-                valid.append({"src": src, "dst": dst, "size": size, "is_dir": src.is_dir(),
-                              "uid": st.st_uid, "gid": st.st_gid})
-                journal["planned"].append({"src": str(src), "dst": str(dst)})
-            except Exception as exc:  # noqa: BLE001
-                manifest["entries"].append({"src": str(raw), "error": str(exc)})
-
-        if not valid:
+                i = 1
+                while dst.exists():
+                    dst = files_dir / f"{rel}.{i}"
+                    i += 1
+                moves.append({"src": src, "dst": dst})
+            except Exception:  # noqa: BLE001
+                continue
+        if not moves:
             shutil.rmtree(bdir, ignore_errors=True)
             return {"batch": bid, "error": "没有任何可移动的条目", "count": 0, "bytes": 0}
-
-        (bdir / "journal.json").write_text(json.dumps(journal, ensure_ascii=False), encoding="utf-8")
-
-        moved, admin_pending, failed = [], [], []
-        for m in valid:
-            try:
-                shutil.move(str(m["src"]), str(m["dst"]))
-                moved.append(m)
-            except FileNotFoundError:
-                # 预检后被删/被移走：跳过，不触发 sudo、不影响整批（H8）
-                manifest["entries"].append({"src": str(m["src"]), "error": "预检后文件已不存在（跳过）"})
-            except PermissionError:
-                admin_pending.append(m)
-            except OSError as exc:
-                failed.append((m, str(exc)))
-            except Exception as exc:  # noqa: BLE001
-                failed.append((m, str(exc)))
-
-        if admin_pending:
-            lines = []
-            for m in admin_pending:
-                lines.append("mkdir -p " + _shq(m["dst"].parent))
-                lines.append("mv " + _shq(m["src"]) + " " + _shq(m["dst"]) + " || exit 1")
-            lines.append("chown -R %d:%d %s" % (os.getuid(), os.getgid(), _shq(files_dir)))
-            ok, err = _run_admin(" && ".join(lines))
-            for m in admin_pending:
-                if ok and m["dst"].exists() and not m["src"].exists():
-                    m["admin"] = True
-                    moved.append(m)
-                else:
-                    failed.append((m, err or "需要管理员权限"))
-
-        if failed:
-            unresolved = _rollback_quarantine(ctx, moved)
-            for m in moved:
-                still = any(m is u for u in unresolved)
-                entry = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
-                         "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"],
-                         "rolled_back": not still, "still_quarantined": still}
-                if m.get("admin"):
-                    entry["admin"] = True
-                manifest["entries"].append(entry)
-            manifest["errors"] = [f"{m['src']}：{e}" for m, e in failed[:10]]
-            manifest["partial"] = bool(unresolved)
-            manifest["rolled_back"] = not unresolved
-            manifest["bytes"] = sum(m["size"] for m in unresolved)
-            (bdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
-                                                encoding="utf-8")
-            try:
-                (bdir / "journal.json").unlink()
-            except FileNotFoundError:
-                pass
-            if unresolved:
-                batches = ctx.batches()
-                batches.append({"batch": bid, "when": manifest["when"], "kind": kind,
-                                "count": len(unresolved), "bytes": manifest["bytes"],
-                                "label": (label + "（部分回滚）").strip()})
-                ctx.save_batches(batches)
-                ctx.log(f"quarantine PARTIAL {bid}: kept {len(unresolved)} entries")
-                return {"batch": bid, "rolled_back": False, "partial": True,
-                        "count": len(unresolved), "bytes": manifest["bytes"],
-                        "error": "；".join(manifest["errors"][:5])}
-            shutil.rmtree(bdir, ignore_errors=True)
-            ctx.log(f"quarantine ROLLED BACK {bid}: {manifest['errors'][:3]}")
-            return {"batch": bid, "rolled_back": True, "count": 0, "bytes": 0,
-                    "error": "；".join(manifest["errors"][:5])}
-
-        total = sum(m["size"] for m in moved)
-        for m in moved:
-            e = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
-                 "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"]}
-            if m.get("admin"):
-                e["admin"] = True
-            manifest["entries"].append(e)
-        manifest["bytes"] = total
-        (bdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
-                                            encoding="utf-8")
-        try:
-            (bdir / "journal.json").unlink()
-        except FileNotFoundError:
-            pass
-        batches = ctx.batches()
-        batches.append({"batch": bid, "when": manifest["when"], "kind": kind,
-                        "count": len(moved), "bytes": total, "label": label})
-        ctx.save_batches(batches)
-        ctx.log(f"quarantine batch {bid}: {len(moved)} entries, {human(total)}")
-        return {"batch": bid, "count": len(moved), "bytes": total, "when": manifest["when"],
-                "kind": kind, "label": label}
+        r = tx_commit(ctx, kind, bid, moves, bdir / "manifest.json",
+                      label=label, cleanup_root=bdir, journal_path=bdir / "journal.json")
+        if r.get("ok"):
+            return {"batch": bid, "count": r["count"], "bytes": r["bytes"],
+                    "when": r.get("when"), "kind": kind, "label": label}
+        out = {"batch": bid, "count": r.get("count", 0), "bytes": r.get("bytes", 0),
+               "error": r.get("error", "移动失败")}
+        if r.get("rolled_back"):
+            out["rolled_back"] = True
+        if r.get("partial"):
+            out["partial"] = True
+        return out
 
 
 def organize_files(ctx: Ctx, items):
@@ -1095,123 +1401,41 @@ def apply_items(ctx: Ctx, ids, action="quarantine"):
 
 
 def undo_batch(ctx: Ctx, batch_id=None):
-    with _QUARANTINE_LOCK:
-        batches = ctx.batches()
-        if not batches:
+    """统一撤销（默认撤销最近一批隔离）。"""
+    with _STATE_LOCK:
+        rows = [r for r in _tx_rows(ctx) if r.get("kind") in _TX_QUARANTINE_KINDS]
+        if not rows:
             return {"ok": False, "error": "没有可撤销的批次"}
         if not batch_id:
-            batch_id = batches[-1]["batch"]
-        # C2：批次号白名单 + 必须在 batches.json 里 + 目录必须在隔离区内
-        if not _batch_id_ok(batch_id):
-            return {"ok": False, "error": "非法批次号"}
-        bdir = ctx.quarantine_dir / batch_id
-        if not _under_dir(bdir, ctx.quarantine_dir):
-            return {"ok": False, "error": "非法批次路径"}
-        if batch_id not in {b["batch"] for b in batches}:
-            return {"ok": False, "error": "批次不存在"}
-        mf = bdir / "manifest.json"
-        if not mf.is_file():
-            return {"ok": False, "error": f"找不到批次 {batch_id} 的 manifest"}
-        manifest = json.loads(mf.read_text(encoding="utf-8"))
-        restored = failed = 0
-        failures = []
-        admin_entries = []
-        for e in manifest["entries"]:
-            if "error" in e and not e.get("still_quarantined"):
-                continue
-            src, dst = Path(e["src"]), Path(e["dst"])
-            if not dst.exists():
-                continue
-            if e.get("admin"):
-                admin_entries.append(e)
-                continue
-            try:
-                if src.exists():
-                    src = src.with_name(src.name + f".restored-{int(time.time())}")
-                src.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dst), str(src))
-                restored += 1
-            except OSError as exc:
-                failed += 1
-                failures.append(f"{dst}：{exc}")
-                ctx.log(f"undo failed {dst} -> {src}: {exc}")
-
-        if admin_entries:
-            lines = []
-            for e in admin_entries:
-                src = Path(e["src"])
-                lines.append("mkdir -p " + _shq(src.parent))
-                lines.append("mv " + _shq(e["dst"]) + " " + _shq(src) + " || exit 1")
-                if e.get("uid") is not None:
-                    lines.append("chown -R %d:%d %s" % (int(e["uid"]), int(e.get("gid", 0)), _shq(src)))
-            ok, err = _run_admin(" && ".join(lines))
-            for e in admin_entries:
-                src, dst = Path(e["src"]), Path(e["dst"])
-                if ok and src.exists() and not dst.exists():
-                    restored += 1
-                else:
-                    failed += 1
-                    failures.append(f"{dst}：{err or '管理员操作失败'}")
-            if not ok:
-                ctx.log(f"admin undo failed: {err}")
-
-        if failed:
-            # C4：有失败就不删批次目录、不删批次记录，让用户能重试
-            manifest["last_undo"] = {"when": now_str(), "restored": restored,
-                                     "failed": failed, "failures": failures[:10]}
-            mf.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-            ctx.log(f"undo {batch_id} PARTIAL: restored={restored} failed={failed}")
-            return {"ok": False, "restored": restored, "failed": failed,
-                    "error": "部分文件没能恢复，批次已保留（可再试一次）；" + "；".join(failures[:3])}
-
-        batches = [b for b in batches if b["batch"] != batch_id]
-        ctx.save_batches(batches)
-        shutil.rmtree(bdir, ignore_errors=True)
-        ctx.log(f"undo {batch_id}: restored={restored} failed=0")
-        return {"ok": True, "restored": restored, "failed": 0}
+            batch_id = rows[-1]["id"]
+        return tx_undo(ctx, batch_id)
 
 
 def purge_batch(ctx: Ctx, batch_id: str):
     """永久删除某一批隔离文件（用户主动确认，不可恢复）。"""
-    if not _batch_id_ok(batch_id):
-        return {"ok": False, "error": "非法批次号"}
-    bdir = ctx.quarantine_dir / batch_id
-    if not _under_dir(bdir, ctx.quarantine_dir):
-        return {"ok": False, "error": "非法批次路径"}
-    batches = ctx.batches()
-    target = next((b for b in batches if b["batch"] == batch_id), None)
-    if not bdir.exists() or target is None:
-        return {"ok": False, "error": "批次不存在"}
-    try:
-        shutil.rmtree(bdir)
-    except OSError as exc:
-        return {"ok": False, "error": str(exc)}
-    ctx.save_batches([b for b in batches if b["batch"] != batch_id])
-    ctx.log(f"purge batch {batch_id}: {target.get('count', 0)} entries, {human(target.get('bytes', 0))}")
-    return {"ok": True, "batch": batch_id, "count": target.get("count", 0),
-            "bytes": target.get("bytes", 0)}
+    return tx_purge(ctx, batch_id)
 
 
 def empty_quarantine(ctx: Ctx):
     """清空整个隔离区（用户主动确认，不可恢复）。"""
-    batches = ctx.batches()
-    removed, total, errors = 0, 0, []
-    for b in list(batches):
-        r = purge_batch(ctx, b["batch"])
-        if r.get("ok"):
-            removed += 1
-            total += r.get("bytes", 0)
-        else:
-            errors.append(r.get("error"))
-    try:
-        for d in ctx.quarantine_dir.iterdir():
-            if d.is_dir():
-                shutil.rmtree(d, ignore_errors=True)
-    except OSError:
-        pass
-    ctx.save_batches([])
-    ctx.log(f"empty quarantine: {removed} batches, {human(total)}")
-    return {"ok": True, "removed": removed, "bytes": total, "errors": errors}
+    with _STATE_LOCK:
+        rows = [r for r in _tx_rows(ctx) if r.get("kind") in _TX_QUARANTINE_KINDS]
+        removed, total, errors = 0, 0, []
+        for b in rows:
+            r = tx_purge(ctx, b["id"])
+            if r.get("ok"):
+                removed += 1
+                total += r.get("bytes", 0)
+            else:
+                errors.append(r.get("error"))
+        try:
+            for d in ctx.quarantine_dir.iterdir():
+                if d.is_dir():
+                    shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+        ctx.log(f"empty quarantine: {removed} batches, {human(total)}")
+        return {"ok": True, "removed": removed, "bytes": total, "errors": errors}
 
 
 def purge(ctx: Ctx, days=None):
@@ -1222,7 +1446,10 @@ def purge(ctx: Ctx, days=None):
     removed_bytes = 0
     keep = []
     for b in batches:
-        bdir = ctx.quarantine_dir / b["batch"]
+        if (b.get("kind") or "manual") not in _TX_QUARANTINE_KINDS:
+            keep.append(b)          # 整理 / AI 归档批次不属于隔离区，不能被 30 天清理
+            continue
+        bdir = Path(b.get("cleanup_root") or (ctx.quarantine_dir / b["id"]))
         try:
             if not bdir.exists():
                 continue
@@ -1655,7 +1882,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.7.2 · 全部本地运行</div>
+      <div>v2.8 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -1841,7 +2068,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.7.2 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.8 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -3119,52 +3346,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def _self_uninstall(self):
-        """把 App（或 App Support 目录）移到隔离区，然后退出。"""
+        """把 App bundle 移到隔离区（统一事务层），然后退出。"""
         try:
             app_bundle = app_bundle_from(Path(__file__).resolve())
             if app_bundle is None:
-                # 命令行模式：没有 App 可卸载。绝不搬 here.parent（可能是家目录/文稿）
                 self._json({"ok": False, "error": "当前是命令行运行，没有可卸载的 App；"
                                                   "直接删除 cleaner.py 所在目录即可"})
                 return
-            targets = [app_bundle]
-            with _QUARANTINE_LOCK:
-                bid = _batch_id("self-uninstall")
-                bdir = self.ctx.quarantine_dir / bid
-                files = bdir / "files"
-                files.mkdir(parents=True, exist_ok=False)
-                entries = []
-                for src in targets:
-                    try:
-                        if not src.exists():
-                            continue
-                        dst = files / src.name
-                        i = 1
-                        while dst.exists():
-                            dst = files / f"{src.name}-{i}"
-                            i += 1
-                        shutil.move(str(src), str(dst))
-                        entries.append({"src": str(src), "dst": str(dst),
-                                        "size": 0, "is_dir": True})
-                    except OSError as exc:  # noqa: BLE001
-                        self.ctx.log(f"self-uninstall move failed {src}: {exc}")
-                if not entries:
-                    shutil.rmtree(bdir, ignore_errors=True)
-                    self._json({"ok": False, "error": "没有权限移动 App（可能在 /Applications 且属主为 root），"
-                                                      "请手动删除"}, 500)
-                    return
-                manifest = {"batch": bid, "when": now_str(), "kind": "self-uninstall",
-                            "label": "卸载清理助手", "entries": entries, "bytes": 0}
-                (bdir / "manifest.json").write_text(
-                    json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-                batches = self.ctx.batches()
-                batches.append({"batch": bid, "when": manifest["when"], "kind": "self-uninstall",
-                                "count": len(entries), "bytes": 0, "label": "卸载清理助手"})
-                self.ctx.save_batches(batches)
-                self.ctx.log(f"self-uninstall: moved {len(entries)} items -> {bdir}")
-                (self.ctx.state_dir / "SELF_UNINSTALLED").write_text(now_str(), encoding="utf-8")
-                self._json({"ok": True,
-                            "msg": "已卸载，App 已移到隔离区；请关闭窗口"})
+            bid = _batch_id("self-uninstall")
+            bdir = self.ctx.quarantine_dir / bid
+            files = bdir / "files"
+            files.mkdir(parents=True, exist_ok=False)
+            dst = files / app_bundle.name
+            r = tx_commit(self.ctx, "self-uninstall", bid,
+                          [{"src": app_bundle, "dst": dst, "size": 0}],
+                          bdir / "manifest.json", label="卸载清理助手",
+                          cleanup_root=bdir, journal_path=bdir / "journal.json",
+                          admin_ok=False)
+            if not r.get("ok"):
+                shutil.rmtree(bdir, ignore_errors=True)
+                self._json({"ok": False,
+                            "error": r.get("error") or "没有权限移动 App，请手动删除"}, 500)
+                return
+            self.ctx.log(f"self-uninstall: moved {app_bundle} -> {dst}")
+            (self.ctx.state_dir / "SELF_UNINSTALLED").write_text(now_str(), encoding="utf-8")
+            self._json({"ok": True, "msg": "已卸载，App 已移到隔离区；请关闭窗口"})
         except Exception as exc:  # noqa: BLE001
             self.ctx.log(f"self-uninstall failed: {exc}")
             try:
@@ -3582,14 +3788,19 @@ def permission_status(ctx: Ctx) -> dict:
             break
         except OSError:
             continue
-    return {"ok": True, "fda": granted,
-            "folders": {
-                "desktop": can_list(home / "Desktop"),
-                "documents": can_list(home / "Documents"),
-                "downloads": can_list(home / "Downloads"),
-            },
-            "photos_needed": False,
-            "note": "照片图库会被跳过，不需要相册权限"}
+    if granted is False:
+        # 没有完全磁盘访问时，不去 scandir 桌面/文稿/下载：否则会触发 TCC 系统弹窗
+        folders = {"desktop": None, "documents": None, "downloads": None}
+        note = "未开完全磁盘访问时不做文件夹探测（避免反复弹权限窗）"
+    else:
+        folders = {
+            "desktop": can_list(home / "Desktop"),
+            "documents": can_list(home / "Documents"),
+            "downloads": can_list(home / "Downloads"),
+        }
+        note = "照片图库会被跳过，不需要相册权限"
+    return {"ok": True, "fda": granted, "folders": folders,
+            "photos_needed": False, "note": note}
 
 
 
@@ -3937,88 +4148,31 @@ def _organize_apply_impl(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
     plan = organize_plan(ctx, dir_path, rule)
     if not plan.get("ok"):
         return {"ok": False, "error": plan.get("error")}
-    moves = plan["moves"]
+    moves = []
+    for m in plan["moves"]:
+        dst = Path(m["dst"])
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            while dst.exists():
+                dst = dst.with_name(dst.stem + "-%d" % (int(time.time() * 1000) % 100000) + dst.suffix)
+        except OSError:
+            pass
+        moves.append({"src": m["src"], "dst": dst, "size": m.get("size")})
     if not moves:
         return {"ok": False, "error": "没有需要整理的文件"}
-    done = []
-    try:
-        for m in moves:
-            src, dst = Path(m["src"]), Path(m["dst"])
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.exists():
-                dst = dst.with_name(dst.stem + "-%d" % (int(time.time() * 1000) % 100000) + dst.suffix)
-            shutil.move(str(src), str(dst))
-            done.append({"src": str(src), "dst": str(dst), "size": m["size"]})
-    except Exception as exc:  # noqa: BLE001
-        for e in done:
-            try:
-                if not Path(e["dst"]).exists():
-                    continue
-                if Path(e["src"]).exists():
-                    continue        # H7：避免把文件挪进同名目录
-                Path(e["src"]).parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(e["dst"], e["src"])
-            except OSError:
-                pass
-        return {"ok": False, "error": str(exc)}
     bid = _batch_id("organize")
-    manifest = {"batch": bid, "when": now_str(), "kind": "organize", "rule": plan["rule"],
-                "dir": plan["dir"], "entries": done,
-                "bytes": sum(e["size"] for e in done)}
-    out_dir = ctx.state_dir / "organize"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"{bid}.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
-                                         encoding="utf-8")
-    batches = _load_json(ctx.state_dir / "organize_batches.json", [])
-    batches.append({"batch": bid, "when": manifest["when"], "dir": plan["dir"],
-                    "rule": plan["rule"], "count": len(done), "bytes": manifest["bytes"]})
-    _save_json(ctx.state_dir / "organize_batches.json", batches)
-    ctx.log(f"organize {bid}: {len(done)} files -> {plan['dir']}")
-    return {"ok": True, "batch": bid, "count": len(done), "bytes": manifest["bytes"],
+    manifest = ctx.state_dir / "organize" / f"{bid}.json"
+    r = tx_commit(ctx, "organize", bid, moves, manifest, label="整理",
+                  journal_path=ctx.state_dir / "organize" / f"{bid}.journal",
+                  admin_ok=False, extra={"dir": plan["dir"], "rule": plan["rule"]})
+    if not r.get("ok"):
+        return {"ok": False, "error": r.get("error", "整理失败")}
+    return {"ok": True, "batch": bid, "count": r["count"], "bytes": r["bytes"],
             "dir": plan["dir"], "groups": len(plan["groups"])}
 
 
 def _organize_undo_impl(ctx: Ctx, batch_id: str) -> dict:
-    with _QUARANTINE_LOCK:
-        if not _batch_id_ok(batch_id):
-            return {"ok": False, "error": "非法批次号"}
-        known = {b["batch"] for b in organize_batches(ctx)}
-        if batch_id not in known:
-            return {"ok": False, "error": "批次不存在"}
-        mf = ctx.state_dir / "organize" / f"{batch_id}.json"
-        if not _under_dir(mf, ctx.state_dir / "organize"):
-            return {"ok": False, "error": "非法批次路径"}
-        if not mf.is_file():
-            return {"ok": False, "error": "找不到这个整理批次"}
-    manifest = json.loads(mf.read_text(encoding="utf-8"))
-    restored = failed = 0
-    parents = set()
-    for e in manifest.get("entries", []):
-        src, dst = Path(e["src"]), Path(e["dst"])
-        if not dst.exists():
-            continue
-        parents.add(dst.parent)
-        try:
-            if src.exists():
-                src = src.with_name(src.name + f".restored-{int(time.time())}")
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(src))
-            restored += 1
-        except OSError:
-            failed += 1
-    # 清掉整理时新建、现在已空的子文件夹
-    for d in sorted(parents, key=lambda p: len(p.parts), reverse=True):
-        try:
-            if d.is_dir() and not any(d.iterdir()):
-                d.rmdir()
-        except OSError:
-            pass
-    mf.unlink(missing_ok=True)
-    batches = [b for b in _load_json(ctx.state_dir / "organize_batches.json", [])
-               if b.get("batch") != batch_id]
-    _save_json(ctx.state_dir / "organize_batches.json", batches)
-    ctx.log(f"organize undo {batch_id}: restored={restored} failed={failed}")
-    return {"ok": True, "restored": restored, "failed": failed}
+    return tx_undo(ctx, batch_id)
 
 
 def organize_undo(ctx: Ctx, batch_id: str) -> dict:
@@ -4042,7 +4196,8 @@ def ai_archive(ctx: Ctx, paths) -> dict:
 
 
 def organize_batches(ctx: Ctx) -> list:
-    return list(reversed(_load_json(ctx.state_dir / "organize_batches.json", [])))[:20]
+    rows = [r for r in _tx_rows(ctx) if r.get("kind") == "organize"]
+    return list(reversed(rows))[:20]
 
 
 def pick_folder_dialog() -> str:
@@ -4208,7 +4363,7 @@ AI_DOC_EXTS = {".md", ".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".rtf",
 _AI_BATCHES = "ai_batches.json"
 
 
-def _ai_candidate(p: Path, ctx: Ctx, ai_dir: Path) -> bool:
+def _ai_candidate(p: Path, ctx: Ctx, ai_dir: Path, checked: bool = False) -> bool:
     try:
         if p.is_symlink() or not p.is_file():
             return False
@@ -4220,10 +4375,15 @@ def _ai_candidate(p: Path, ctx: Ctx, ai_dir: Path) -> bool:
             return False
         if "归档" in str(p):
             return False
-        if is_under(p, ctx.sensitive):
-            return False
-        if is_under(p, [ctx.quarantine_dir]):
-            return False
+        if not checked:
+            if is_under(p, ctx.sensitive):
+                return False
+            if is_under(p, [ctx.quarantine_dir]):
+                return False
+        if checked:
+            pn = _norm_one(str(p))
+            an = _norm_one(str(ai_dir))
+            return pn == an or pn.startswith(an + os.sep)
         if is_under(p, [ai_dir]):
             return True
         hints = tuple(ctx.config.get("ai_md_name_hints") or [])
@@ -4280,6 +4440,15 @@ def _scan_ai_artifacts(ctx: Ctx) -> dict:
 
     candidates = []
     seen = set()
+    sens_norm = [_norm_one(str(x)) for x in ctx.sensitive]
+    q_norm = _norm_one(str(ctx.quarantine_dir))
+    ai_norm = _norm_one(str(ai_dir))
+
+    def _pruned_dir(d: Path) -> bool:
+        dn = _norm_one(str(d))
+        return dn == q_norm or dn.startswith(q_norm + os.sep) or \
+            any(dn == s or dn.startswith(s + os.sep) for s in sens_norm)
+
     for base, max_depth in scan_roots:
         try:
             for dirpath, dirnames, filenames in os.walk(base):
@@ -4287,12 +4456,13 @@ def _scan_ai_artifacts(ctx: Ctx) -> dict:
                 if depth >= max_depth:
                     dirnames[:] = []
                 dirnames[:] = [d for d in dirnames
-                               if d not in ctx.prune_names and not d.startswith(".")]
+                               if d not in ctx.prune_names and not d.startswith(".")
+                               and not _pruned_dir(Path(dirpath) / d)]
                 for fn in filenames:
                     fp = Path(dirpath) / fn
                     if str(fp) in seen:
                         continue
-                    if not _ai_candidate(fp, ctx, ai_dir):
+                    if not _ai_candidate(fp, ctx, ai_dir, checked=True):
                         continue
                     seen.add(str(fp))
                     candidates.append(fp)
@@ -4371,99 +4541,38 @@ def _ai_archive_impl(ctx: Ctx, paths) -> dict:
     dest_root = _ai_archive_dir(ctx)
     dest_root.mkdir(parents=True, exist_ok=True)
     bid = _batch_id("ai-archive")
-    entries = []
-    moved = []
-    try:
-        for raw in paths or []:
-            src = Path(raw).expanduser()
-            try:
-                src = src.resolve()
-            except OSError:
-                pass
-            if src.is_symlink() or not src.is_file():
-                continue
-            if not is_under(src, [ctx.home]):
-                continue
-            # H6：循环找不冲突的名字，避免静默覆盖
-            dst = dest_root / src.name
-            i = 1
-            while dst.exists():
-                dst = dest_root / f"{src.stem}-{i}{src.suffix}"
-                i += 1
-            shutil.move(str(src), str(dst))
-            entries.append({"src": str(src), "dst": str(dst),
-                            "size": dst.stat().st_size})
-            moved.append((src, dst))
-    except Exception as exc:  # noqa: BLE001
-        for src, dst in moved:
-            try:
-                if not dst.exists():
-                    continue
-                if Path(src).exists():
-                    continue        # H7：原位置已有文件，不能把副本塞进其内部
-                Path(src).parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dst), str(src))
-            except OSError:
-                pass
-        return {"ok": False, "error": str(exc)}
-
-    manifest = {"batch": bid, "when": now_str(), "kind": "ai-archive",
-                "label": "AI 副产物归档", "entries": entries,
-                "bytes": sum(e["size"] for e in entries)}
-    (ctx.state_dir / "ai_archive").mkdir(parents=True, exist_ok=True)
-    (ctx.state_dir / "ai_archive" / f"{bid}.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-    batches = _load_json(_ai_batches_path(ctx), [])
-    batches.append({"batch": bid, "when": manifest["when"], "kind": "ai-archive",
-                    "dir": str(dest_root), "count": len(entries),
-                    "bytes": manifest["bytes"]})
-    _save_json(_ai_batches_path(ctx), batches)
-    ctx.log(f"ai archive {bid}: {len(entries)} files -> {dest_root}")
-    return {"ok": True, "batch": bid, "count": len(entries),
-            "bytes": manifest["bytes"], "dir": str(dest_root).replace(str(ctx.home), "~")}
+    moves = []
+    for raw in paths or []:
+        src = Path(raw).expanduser()
+        try:
+            src = src.resolve()
+        except OSError:
+            pass
+        if src.is_symlink() or not src.is_file():
+            continue
+        if not is_under(src, [ctx.home]):
+            continue
+        dst = dest_root / src.name
+        i = 1
+        while dst.exists():
+            dst = dest_root / f"{src.stem}-{i}{src.suffix}"
+            i += 1
+        moves.append({"src": src, "dst": dst, "size": None})
+    if not moves:
+        return {"ok": False, "error": "没有可归档的文件"}
+    manifest = ctx.state_dir / "ai_archive" / f"{bid}.json"
+    r = tx_commit(ctx, "ai-archive", bid, moves, manifest, label="AI 副产物归档",
+                  journal_path=ctx.state_dir / "ai_archive" / f"{bid}.journal",
+                  admin_ok=False, extra={"dir": str(dest_root)})
+    if not r.get("ok"):
+        return {"ok": False, "error": r.get("error", "归档失败")}
+    return {"ok": True, "batch": bid, "count": r["count"], "bytes": r["bytes"],
+            "dir": str(dest_root).replace(str(ctx.home), "~")}
 
 
 def _ai_undo_impl(ctx: Ctx, batch_id: str) -> dict:
     """撤销一次 AI 副产物归档。"""
-    with _QUARANTINE_LOCK:
-        if not _batch_id_ok(batch_id):
-            return {"ok": False, "error": "非法批次号"}
-        known = {b["batch"] for b in _load_json(_ai_batches_path(ctx), [])}
-        if batch_id not in known:
-            return {"ok": False, "error": "批次不存在"}
-        mf = ctx.state_dir / "ai_archive" / f"{batch_id}.json"
-        if not _under_dir(mf, ctx.state_dir / "ai_archive"):
-            return {"ok": False, "error": "非法批次路径"}
-        if not mf.is_file():
-            return {"ok": False, "error": "找不到这个归档批次"}
-    manifest = json.loads(mf.read_text(encoding="utf-8"))
-    restored = failed = 0
-    parents = set()
-    for e in manifest.get("entries", []):
-        src, dst = Path(e["src"]), Path(e["dst"])
-        if not dst.exists():
-            continue
-        parents.add(dst.parent)
-        try:
-            if src.exists():
-                src = src.with_name(src.name + f".restored-{int(time.time())}")
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(src))
-            restored += 1
-        except OSError:
-            failed += 1
-    # 清掉整理时新建、现在已空的子文件夹
-    for d in sorted(parents, key=lambda p: len(p.parts), reverse=True):
-        try:
-            if d.is_dir() and not any(d.iterdir()):
-                d.rmdir()
-        except OSError:
-            pass
-    mf.unlink(missing_ok=True)
-    batches = [b for b in _load_json(_ai_batches_path(ctx), []) if b.get("batch") != batch_id]
-    _save_json(_ai_batches_path(ctx), batches)
-    ctx.log(f"ai undo {batch_id}: restored={restored} failed={failed}")
-    return {"ok": True, "restored": restored, "failed": failed}
+    return tx_undo(ctx, batch_id)
 
 
 # --------------------------------------------------------------------------
@@ -4506,6 +4615,10 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
             return _STORAGE_CACHE["data"]
     total, used, free = _df_root()
     home = ctx.home
+    try:
+        fda_ok = permission_status(ctx).get("fda")
+    except Exception:  # noqa: BLE001
+        fda_ok = None
     groups = [
         ("应用程序", ["/Applications", str(home / "Applications")]),
         ("文稿", [str(home / "Documents")]),
@@ -4529,6 +4642,10 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
                 total += _du_size(p)
         return total
 
+    if fda_ok is False:
+        # 没有 FDA 时 du 这些目录会触发 TCC 弹窗，只统计不需要授权的部分
+        protected = {"文稿", "下载", "桌面", "图片", "音乐", "影片", "资源库与缓存"}
+        groups = [g for g in groups if g[0] not in protected]
     cats = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         sizes = list(ex.map(size_of, [paths for _, paths in groups]))
@@ -4542,7 +4659,8 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
     cats.sort(key=lambda c: -c["bytes"])
     data = {"ok": True, "total": total, "used": used, "free": free,
             "percent": round(used / total * 100, 1) if total else 0,
-            "photos_skipped": _has_photos_library(home),
+            "photos_skipped": _has_photos_library(home) if fda_ok is not False else False,
+            "limited": fda_ok is False,
             "categories": cats, "generated": now_str()}
     with _STORAGE_LOCK:
         _STORAGE_CACHE["at"] = time.time()
