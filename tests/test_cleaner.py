@@ -370,6 +370,133 @@ class HarnessTests(Base):
         self.assertNotIn("credentials", [i["key"] for i in dsh["items"] if i["safety"] != "keep"])
 
 
+class SecurityTests(Base):
+    def _file(self, name):
+        f = self.home / name
+        f.write_text("x")
+        return f
+
+    def test_is_under_不可被dotdot绕过(self):
+        evil = str(self.home) + "/../SECRET/passwd.txt"
+        self.assertFalse(m.is_under(evil, [self.home]), evil)
+        self.assertTrue(m.is_under(self.home / "Desktop", [self.home]))
+        # 大小写不敏感（APFS）
+        self.assertTrue(m.is_under(Path(str(self.home).upper()), [str(self.home)]))
+
+    def test_同秒两批不会互相覆盖(self):
+        a, b = self._file("a.txt"), self._file("b.txt")
+        r1 = m.quarantine_batch(self.ctx, [{"path": str(a)}])
+        r2 = m.quarantine_batch(self.ctx, [{"path": str(b)}])
+        self.assertNotEqual(r1["batch"], r2["batch"])
+        mf1 = self.quarantine / r1["batch"] / "manifest.json"
+        mf2 = self.quarantine / r2["batch"] / "manifest.json"
+        self.assertTrue(mf1.is_file() and mf2.is_file())
+        e1 = json.loads(mf1.read_text())["entries"]
+        e2 = json.loads(mf2.read_text())["entries"]
+        self.assertTrue(any("a.txt" in e["src"] for e in e1))
+        self.assertTrue(any("b.txt" in e["src"] for e in e2))
+        self.assertTrue(m.undo_batch(self.ctx, r1["batch"])["ok"])
+        self.assertTrue(m.undo_batch(self.ctx, r2["batch"])["ok"])
+        self.assertTrue(a.exists() and b.exists())
+
+    def test_undo失败时保留批次(self):
+        a, b = self._file("u1.txt"), self._file("u2.txt")
+        r = m.quarantine_batch(self.ctx, [{"path": str(a)}, {"path": str(b)}])
+        orig = m.shutil.move
+
+        def flaky(src, dst):
+            if "u2.txt" in str(src):
+                raise PermissionError("mock")
+            return orig(src, dst)
+
+        m.shutil.move = flaky
+        try:
+            res = m.undo_batch(self.ctx, r["batch"])
+        finally:
+            m.shutil.move = orig
+        self.assertFalse(res["ok"])
+        self.assertTrue((self.quarantine / r["batch"] / "manifest.json").exists(), "失败时批次必须保留")
+        self.assertIn(r["batch"], [x["batch"] for x in self.ctx.batches()])
+        # 重试（模拟修好后）应能恢复
+        res2 = m.undo_batch(self.ctx, r["batch"])
+        self.assertTrue(res2["ok"], res2)
+
+    def test_非法批次号被拒(self):
+        for bad in ("../x", "a/b", "", "..", "x" * 200):
+            r = m.undo_batch(self.ctx, bad)
+            self.assertFalse(r["ok"], bad)
+
+    def test_回滚失败的条目保留在manifest(self):
+        files = [self._file(f"r{i}.txt") for i in range(3)]
+        orig = m.shutil.move
+        state = {"n": 0}
+
+        def flaky(src, dst):
+            state["n"] += 1
+            # 前两次成功，第三次失败（触发整批回滚）；回滚时第一次也失败
+            if state["n"] == 3 or state["n"] == 4:
+                raise OSError("mock fail")
+            return orig(src, dst)
+
+        m.shutil.move = flaky
+        try:
+            r = m.quarantine_batch(self.ctx, [{"path": str(f)} for f in files])
+        finally:
+            m.shutil.move = orig
+        self.assertFalse(r.get("count", 0) >= 3)
+        if (self.quarantine / r["batch"] / "manifest.json").exists():
+            manifest = json.loads((self.quarantine / r["batch"] / "manifest.json").read_text())
+            self.assertTrue(any("src" in e for e in manifest["entries"]))
+        else:
+            # 全部回滚成功也可以接受，但不能有文件丢失
+            for f in files:
+                self.assertTrue(f.exists() or (self.quarantine / r["batch"]).exists())
+
+    def test_整理黑名单(self):
+        lib = self.home / "Library" / "Preferences"
+        lib.mkdir(parents=True)
+        with self.assertRaises(RuntimeError):
+            m.organize_plan(self.ctx, str(lib), "ext")
+
+    def test_HTTP层拒绝跨站与缺token(self):
+        import http.client, threading
+        from http.server import ThreadingHTTPServer
+        m.Handler.ctx = self.ctx
+        m.Handler.token = "testtoken"
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), m.Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def req(method, path, body=b"{}", headers=None):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request(method, path, body=body, headers=headers or {})
+                r = c.getresponse()
+                data = r.read()
+                c.close()
+                return r.status, data
+
+            st, _ = req("POST", "/api/apply",
+                        headers={"Content-Type": "text/plain", "Origin": "https://evil.example.com"})
+            self.assertEqual(st, 403)
+            st, _ = req("POST", "/api/apply", headers={"Content-Type": "application/json"})
+            self.assertEqual(st, 403)
+            st, _ = req("POST", "/api/apply",
+                        headers={"Content-Type": "application/json",
+                                 "X-Cleaner-Token": "testtoken"})
+            self.assertEqual(st, 200)
+            # 恶意 Host：手动构造请求
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.putrequest("GET", "/api/state", skip_host=True)
+            c.putheader("Host", "evil.example.com")
+            c.endheaders()
+            r = c.getresponse()
+            self.assertEqual(r.status, 403)
+            c.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"

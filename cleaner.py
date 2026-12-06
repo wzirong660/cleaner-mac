@@ -43,6 +43,9 @@ import sys
 import threading
 import time
 import uuid
+import unicodedata
+import secrets
+from functools import lru_cache
 import webbrowser
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,26 +82,40 @@ def expand(p: str) -> Path:
     return Path(os.path.expanduser(str(p))).resolve()
 
 
+@lru_cache(maxsize=1024)
+def _norm_path_cached(s: str) -> str:
+    """realpath + NFD + casefold，兼容 APFS 大小写不敏感与 Unicode 规范化。"""
+    try:
+        rp = os.path.realpath(s)
+    except OSError:
+        rp = s
+    return unicodedata.normalize("NFD", rp).casefold()
+
+
 def is_under(path: Path, prefixes) -> bool:
     s = str(path)
-    for pre in prefixes:
-        if not pre:
-            continue
-        p = str(pre)
-        if s == p or s.startswith(p + os.sep):
-            return True
-    # 兜底：处理 /var -> /private/var 这类符号链接
-    try:
-        rs = os.path.realpath(s)
+    # 快路径：不含 .. 时先做字符串比较；但最终必须用归一化结果确认，避免 `..` 穿透
+    if ".." not in s:
         for pre in prefixes:
             if not pre:
                 continue
-            rp = os.path.realpath(str(pre))
-            if rs == rp or rs.startswith(rp + os.sep):
+            p = str(pre)
+            if s == p or s.startswith(p + os.sep):
                 return True
-    except OSError:
-        pass
+    rs = _norm_path_cached(s)
+    for pre in prefixes:
+        if not pre:
+            continue
+        rp = _norm_path_cached(str(pre))
+        if rs == rp or rs.startswith(rp + os.sep):
+            return True
     return False
+
+
+def _under_dir(path, root) -> bool:
+    a = os.path.realpath(str(path))
+    b = os.path.realpath(str(root))
+    return a == b or a.startswith(b + os.sep)
 
 
 def safe_rmtree(p: Path) -> None:
@@ -392,7 +409,10 @@ def sha256_file(p: str, limit: int) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             total += len(chunk)
             if total > limit:
-                return "big:" + str(total)
+                try:
+                    return "big:" + str(os.path.getsize(p))
+                except OSError:
+                    return "big:" + str(total)
             h.update(chunk)
     return h.hexdigest()
 
@@ -467,6 +487,8 @@ def scan(ctx: Ctx, dry_run: bool = False):
     tasks = []
     budget = max_hash
     for size, group in by_size.items():
+        if budget <= 0:
+            break                       # M4：预算耗尽就停，别只 break 内层
         if len(group) < 2:
             continue
         for f in group:
@@ -475,8 +497,16 @@ def scan(ctx: Ctx, dry_run: bool = False):
             budget -= size
             tasks.append(f)
 
+    def _hash_key(f):
+        try:
+            st = os.stat(f["path"])
+            return "%s|%d|%.3f|%d|%.3f" % (f["path"], f["size"], f["mtime"],
+                                           st.st_ino, st.st_ctime)
+        except OSError:
+            return "%s|%d|%.3f" % (f["path"], f["size"], f["mtime"])
+
     def hash_one(f):
-        key = "%s|%d|%.3f" % (f["path"], f["size"], f["mtime"])
+        key = _hash_key(f)
         if key in hash_cache:
             return key, hash_cache[key]
         try:
@@ -498,14 +528,14 @@ def scan(ctx: Ctx, dry_run: bool = False):
         if len(group) < 2:
             continue
         for f in group:
-            key = "%s|%d|%.3f" % (f["path"], f["size"], f["mtime"])
+            key = _hash_key(f)
             h = results.get(key)
             if h:
                 by_hash.setdefault((size, h), []).append(f)
 
     if len(new_hash_cache) > 20000:
         new_hash_cache = dict(list(new_hash_cache.items())[-20000:])
-    cache_hits = sum(1 for f in tasks if "%s|%d|%.3f" % (f["path"], f["size"], f["mtime"]) in hash_cache)
+    cache_hits = sum(1 for f in tasks if _hash_key(f) in hash_cache)
     ctx.log(f"dup hashing: {len(tasks)} 个候选, 缓存命中 {cache_hits}, 用时 {time.time()-dot0:.2f}s")
     _save_json(hash_cache_path, new_hash_cache)
 
@@ -546,8 +576,9 @@ def scan(ctx: Ctx, dry_run: bool = False):
             last_used = _last_used_ts(p)
             if last_used is not None and age_days(last_used) < th["big_file_days"]:
                 continue
+            extra = "（无法确认上次使用，请先确认）" if last_used is None else ""
             add("big_file", p, f["size"], f["mtime"],
-                f"{int(age_days(f['mtime']))} 天没动的大文件（{human(f['size'])}），删前请确认")
+                f"{int(age_days(f['mtime']))} 天没动的大文件（{human(f['size'])}），删前请确认{extra}")
 
     # ---- 5. 旧截图 ----
     shot_re = re.compile(r"^(Screen Shot|Screenshot|截屏|屏幕快照|CleanShot)", re.I)
@@ -580,7 +611,8 @@ def scan(ctx: Ctx, dry_run: bool = False):
     hints = tuple(ctx.config.get("ai_md_name_hints") or [])
     loose = [expand(x) for x in (ctx.config.get("ai_loose_dirs") or [])]
     ai_dir = expand(ctx.config.get("ai_artifact_dir", "~/Documents/AI产物"))
-    keep_md = {"readme.md", "readme-给glm.md", "agents.md", "changelog.md", "license.md"}
+    keep_md = {x.lower() for x in (ctx.config.get("ai_keep_md")
+                                   or ["readme.md", "agents.md", "changelog.md", "license.md"])}
 
     for f in files:
         p = Path(f["path"])
@@ -735,31 +767,55 @@ def _shq(p) -> str:
     return shlex.quote(str(p))
 
 
+_BATCH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_QUARANTINE_LOCK = threading.RLock()
+_SERVER_TOKEN = None
+
+
 def _batch_id(kind: str) -> str:
-    return f"{kind}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    # 加随机后缀：同秒多次操作不会落到同一个批次目录（C1）
+    return f"{kind}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+
+def _batch_id_ok(batch_id: str) -> bool:
+    return bool(batch_id) and bool(_BATCH_RE.match(batch_id)) and ".." not in batch_id
 
 
 def _rollback_quarantine(ctx: Ctx, moved):
-    """把已移动的条目移回原处（用于批量失败回滚）。"""
+    """把已移动的条目移回原处；返回没恢复成功的条目（H7/C5）。"""
+    unresolved = []
     normal = [m for m in moved if not m.get("admin")]
     admin = [m for m in moved if m.get("admin")]
     for m in normal:
         try:
-            if m["dst"].exists():
-                Path(m["src"]).parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(m["dst"]), str(m["src"]))
+            if not m["dst"].exists():
+                continue
+            src = Path(m["src"])
+            if src.exists():
+                # 原位置已有同名文件：不能把 dst 塞进 src 目录里（H7）
+                unresolved.append(m)
+                ctx.log(f"rollback skipped (src exists): {src}")
+                continue
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(m["dst"]), str(src))
         except OSError as exc:
+            unresolved.append(m)
             ctx.log(f"rollback failed {m['dst']} -> {m['src']}: {exc}")
     if admin:
         lines = []
         for m in admin:
             lines.append("mkdir -p " + _shq(Path(m["src"]).parent))
-            lines.append("mv " + _shq(m["dst"]) + " " + _shq(m["src"]))
+            lines.append("mv " + _shq(m["dst"]) + " " + _shq(m["src"]) + " || exit 1")
             if m.get("uid") is not None:
                 lines.append("chown -R %d:%d %s" % (int(m["uid"]), int(m.get("gid", 0)), _shq(m["src"])))
-        ok, err = _run_admin(" ; ".join(lines))
+        ok, err = _run_admin(" && ".join(lines))
+        for m in admin:
+            if ok and Path(m["src"]).exists() and not Path(m["dst"]).exists():
+                continue
+            unresolved.append(m)
         if not ok:
             ctx.log(f"admin rollback failed: {err}")
+    return unresolved
 
 
 def recover_incomplete(ctx: Ctx) -> int:
@@ -806,100 +862,144 @@ def recover_incomplete(ctx: Ctx) -> int:
 
 
 def quarantine_batch(ctx: Ctx, entries, kind="manual", label=""):
-    """事务化把 entries 移进隔离区：先预检 → 移动 → 任一失败整批回滚；崩溃可恢复。"""
-    bid = _batch_id(kind)
-    bdir = ctx.quarantine_dir / bid
-    files_dir = bdir / "files"
-    files_dir.mkdir(parents=True, exist_ok=True)
-    journal = {"batch": bid, "when": now_str(), "kind": kind, "label": label, "planned": []}
-    manifest = {"batch": bid, "when": journal["when"], "kind": kind, "label": label, "entries": []}
-
-    valid = []
-    for e in entries:
-        src = Path(e["path"] if isinstance(e, dict) else e)
-        try:
-            if src.is_symlink() or not src.exists():
-                manifest["entries"].append({"src": str(src), "error": "不存在或无法移动"})
+    """事务化把 entries 移进隔离区：预检 → 移动 → 失败整批回滚；崩溃可恢复。
+    安全要点：批次号唯一（uuid）、全局隔离锁串行化、回滚失败的文件必须留在可撤销批次里。"""
+    with _QUARANTINE_LOCK:
+        bid = ""
+        bdir = None
+        files_dir = None
+        for _attempt in range(3):
+            bid = _batch_id(kind)
+            bdir = ctx.quarantine_dir / bid
+            try:
+                files_dir = bdir / "files"
+                files_dir.mkdir(parents=True, exist_ok=False)   # 冲突必须硬失败，不能复用目录
+                break
+            except FileExistsError:
                 continue
-            rel = str(src).lstrip(os.sep)
-            dst = files_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.exists():
-                dst = dst.with_name(dst.name + f".{int(time.time()*1000)%100000}")
-            st = src.stat()
-            size = _du_size(src) if src.is_dir() else st.st_size
-            valid.append({"src": src, "dst": dst, "size": size, "is_dir": src.is_dir(),
-                          "uid": st.st_uid, "gid": st.st_gid})
-            journal["planned"].append({"src": str(src), "dst": str(dst)})
-        except Exception as exc:  # noqa: BLE001
-            manifest["entries"].append({"src": str(src), "error": str(exc)})
+        if bdir is None or files_dir is None:
+            return {"batch": "", "error": "无法创建隔离批次目录", "count": 0, "bytes": 0}
 
-    if not valid:
-        shutil.rmtree(bdir, ignore_errors=True)
-        return {"batch": bid, "error": "没有任何可移动的条目", "count": 0, "bytes": 0}
+        journal = {"batch": bid, "when": now_str(), "kind": kind, "label": label, "planned": []}
+        manifest = {"batch": bid, "when": journal["when"], "kind": kind, "label": label,
+                    "entries": []}
 
-    (bdir / "journal.json").write_text(json.dumps(journal, ensure_ascii=False), encoding="utf-8")
+        valid = []
+        for e in entries:
+            raw = e["path"] if isinstance(e, dict) else e
+            try:
+                src = Path(raw).expanduser()
+                try:
+                    src = src.resolve()
+                except OSError:
+                    pass
+                if src.is_symlink() or not src.exists():
+                    manifest["entries"].append({"src": str(src), "error": "不存在或无法移动"})
+                    continue
+                rel = str(src).lstrip(os.sep)
+                dst = files_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():
+                    dst = dst.with_name(dst.name + f".{int(time.time()*1000)%100000}")
+                st = src.stat()
+                size = _du_size(src) if src.is_dir() else st.st_size
+                valid.append({"src": src, "dst": dst, "size": size, "is_dir": src.is_dir(),
+                              "uid": st.st_uid, "gid": st.st_gid})
+                journal["planned"].append({"src": str(src), "dst": str(dst)})
+            except Exception as exc:  # noqa: BLE001
+                manifest["entries"].append({"src": str(raw), "error": str(exc)})
 
-    moved, admin_pending, failed = [], [], []
-    for m in valid:
-        try:
-            shutil.move(str(m["src"]), str(m["dst"]))
-            moved.append(m)
-        except (PermissionError, OSError):
-            admin_pending.append(m)
-        except Exception as exc:  # noqa: BLE001
-            failed.append((m, str(exc)))
+        if not valid:
+            shutil.rmtree(bdir, ignore_errors=True)
+            return {"batch": bid, "error": "没有任何可移动的条目", "count": 0, "bytes": 0}
 
-    if admin_pending:
-        lines = []
-        for m in admin_pending:
-            lines.append("mkdir -p " + _shq(m["dst"].parent))
-            lines.append("mv " + _shq(m["src"]) + " " + _shq(m["dst"]))
-        lines.append("chown -R %d:%d %s" % (os.getuid(), os.getgid(), _shq(files_dir)))
-        ok, err = _run_admin(" ; ".join(lines))
-        for m in admin_pending:
-            if ok and m["dst"].exists():
-                m["admin"] = True
+        (bdir / "journal.json").write_text(json.dumps(journal, ensure_ascii=False), encoding="utf-8")
+
+        moved, admin_pending, failed = [], [], []
+        for m in valid:
+            try:
+                shutil.move(str(m["src"]), str(m["dst"]))
                 moved.append(m)
-            else:
-                failed.append((m, err or "需要管理员权限"))
+            except FileNotFoundError:
+                # 预检后被删/被移走：跳过，不触发 sudo、不影响整批（H8）
+                manifest["entries"].append({"src": str(m["src"]), "error": "预检后文件已不存在（跳过）"})
+            except PermissionError:
+                admin_pending.append(m)
+            except OSError as exc:
+                failed.append((m, str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                failed.append((m, str(exc)))
 
-    if failed:
-        _rollback_quarantine(ctx, moved)
-        manifest["rolled_back"] = True
-        manifest["errors"] = [f"{m['src']}：{e}" for m, e in failed[:10]]
-        manifest["bytes"] = 0
+        if admin_pending:
+            lines = []
+            for m in admin_pending:
+                lines.append("mkdir -p " + _shq(m["dst"].parent))
+                lines.append("mv " + _shq(m["src"]) + " " + _shq(m["dst"]) + " || exit 1")
+            lines.append("chown -R %d:%d %s" % (os.getuid(), os.getgid(), _shq(files_dir)))
+            ok, err = _run_admin(" && ".join(lines))
+            for m in admin_pending:
+                if ok and m["dst"].exists() and not m["src"].exists():
+                    m["admin"] = True
+                    moved.append(m)
+                else:
+                    failed.append((m, err or "需要管理员权限"))
+
+        if failed:
+            unresolved = _rollback_quarantine(ctx, moved)
+            for m in moved:
+                still = any(m is u for u in unresolved)
+                entry = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
+                         "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"],
+                         "rolled_back": not still, "still_quarantined": still}
+                if m.get("admin"):
+                    entry["admin"] = True
+                manifest["entries"].append(entry)
+            manifest["errors"] = [f"{m['src']}：{e}" for m, e in failed[:10]]
+            manifest["partial"] = bool(unresolved)
+            manifest["rolled_back"] = not unresolved
+            manifest["bytes"] = sum(m["size"] for m in unresolved)
+            (bdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                                                encoding="utf-8")
+            try:
+                (bdir / "journal.json").unlink()
+            except FileNotFoundError:
+                pass
+            if unresolved:
+                batches = ctx.batches()
+                batches.append({"batch": bid, "when": manifest["when"], "kind": kind,
+                                "count": len(unresolved), "bytes": manifest["bytes"],
+                                "label": (label + "（部分回滚）").strip()})
+                ctx.save_batches(batches)
+                ctx.log(f"quarantine PARTIAL {bid}: kept {len(unresolved)} entries")
+                return {"batch": bid, "rolled_back": False, "partial": True,
+                        "count": len(unresolved), "bytes": manifest["bytes"],
+                        "error": "；".join(manifest["errors"][:5])}
+            shutil.rmtree(bdir, ignore_errors=True)
+            ctx.log(f"quarantine ROLLED BACK {bid}: {manifest['errors'][:3]}")
+            return {"batch": bid, "rolled_back": True, "count": 0, "bytes": 0,
+                    "error": "；".join(manifest["errors"][:5])}
+
+        total = sum(m["size"] for m in moved)
+        for m in moved:
+            e = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
+                 "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"]}
+            if m.get("admin"):
+                e["admin"] = True
+            manifest["entries"].append(e)
+        manifest["bytes"] = total
         (bdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
                                             encoding="utf-8")
         try:
             (bdir / "journal.json").unlink()
         except FileNotFoundError:
             pass
-        ctx.log(f"quarantine ROLLED BACK {bid}: {manifest['errors'][:3]}")
-        return {"batch": bid, "rolled_back": True, "count": 0, "bytes": 0,
-                "error": "；".join(manifest["errors"][:5])}
-
-    total = sum(m["size"] for m in moved)
-    for m in moved:
-        e = {"src": str(m["src"]), "dst": str(m["dst"]), "size": m["size"],
-             "is_dir": m["is_dir"], "uid": m["uid"], "gid": m["gid"]}
-        if m.get("admin"):
-            e["admin"] = True
-        manifest["entries"].append(e)
-    manifest["bytes"] = total
-    (bdir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
-                                        encoding="utf-8")
-    try:
-        (bdir / "journal.json").unlink()
-    except FileNotFoundError:
-        pass
-    batches = ctx.batches()
-    batches.append({"batch": bid, "when": manifest["when"], "kind": kind,
-                    "count": len(moved), "bytes": total, "label": label})
-    ctx.save_batches(batches)
-    ctx.log(f"quarantine batch {bid}: {len(moved)} entries, {human(total)}")
-    return {"batch": bid, "count": len(moved), "bytes": total, "when": manifest["when"],
-            "kind": kind, "label": label}
+        batches = ctx.batches()
+        batches.append({"batch": bid, "when": manifest["when"], "kind": kind,
+                        "count": len(moved), "bytes": total, "label": label})
+        ctx.save_batches(batches)
+        ctx.log(f"quarantine batch {bid}: {len(moved)} entries, {human(total)}")
+        return {"batch": bid, "count": len(moved), "bytes": total, "when": manifest["when"],
+                "kind": kind, "label": label}
 
 
 def organize_files(ctx: Ctx, items):
@@ -952,8 +1052,6 @@ def apply_items(ctx: Ctx, ids, action="quarantine"):
             latest["items"] = [it for it in latest.get("items", [])
                                if it["id"] not in chosen_ids]
             ctx.save_pending(latest)
-        ignored = ctx.ignores()
-        ctx.save_ignores(ignored)
         return {"ok": True, "batch": batch["batch"], "count": len(chosen),
                 "bytes": batch["bytes"]}
     if action == "organize":
@@ -973,77 +1071,110 @@ def apply_items(ctx: Ctx, ids, action="quarantine"):
                 pass
         return {"ok": True, "count": len(moved), "bytes": total}
     if action == "keep":
-        ignored = ctx.ignores()
-        chosen_ids = set()
-        for it in chosen:
-            ignored.append({"path": it["path"], "size": it["size"],
-                            "mtime": it["mtime"], "when": now_str()})
-            chosen_ids.add(it["id"])
-        ctx.save_ignores(ignored)
-        pending["items"] = [it for it in pending.get("items", []) if it["id"] not in chosen_ids]
         with ctx._lock:
+            pending = ctx.pending()
+            by_id2 = {it["id"]: it for it in (pending.get("items") or [])}
+            ignored = ctx.ignores()
+            chosen_ids = set()
+            for iid in ids:
+                it = by_id2.get(iid)
+                if not it:
+                    continue
+                ignored.append({"path": it["path"], "size": it["size"],
+                                "mtime": it["mtime"], "when": now_str()})
+                chosen_ids.add(it["id"])
+            ctx.save_ignores(ignored)
+            pending["items"] = [it for it in pending.get("items", [])
+                                if it["id"] not in chosen_ids]
             ctx.save_pending(pending)
-        return {"ok": True, "count": len(chosen)}
+        return {"ok": True, "count": len(chosen_ids)}
     return {"ok": False, "error": f"未知操作 {action}"}
 
 
 def undo_batch(ctx: Ctx, batch_id=None):
-    batches = ctx.batches()
-    if not batches:
-        return {"ok": False, "error": "没有可撤销的批次"}
-    if not batch_id:
-        batch_id = batches[-1]["batch"]
-    bdir = ctx.quarantine_dir / batch_id
-    mf = bdir / "manifest.json"
-    if not mf.is_file():
-        return {"ok": False, "error": f"找不到批次 {batch_id} 的 manifest"}
-    manifest = json.loads(mf.read_text(encoding="utf-8"))
-    restored = failed = 0
-    admin_entries = []
-    for e in manifest["entries"]:
-        if "error" in e:
-            continue
-        src, dst = Path(e["src"]), Path(e["dst"])
-        if not dst.exists():
-            continue
-        if e.get("admin"):
-            admin_entries.append(e)
-            continue
-        try:
-            if src.exists():
-                src = src.with_name(src.name + f".restored-{int(time.time())}")
-            src.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(src))
-            restored += 1
-        except OSError as exc:
-            failed += 1
-            ctx.log(f"undo failed {dst} -> {src}: {exc}")
+    with _QUARANTINE_LOCK:
+        batches = ctx.batches()
+        if not batches:
+            return {"ok": False, "error": "没有可撤销的批次"}
+        if not batch_id:
+            batch_id = batches[-1]["batch"]
+        # C2：批次号白名单 + 必须在 batches.json 里 + 目录必须在隔离区内
+        if not _batch_id_ok(batch_id):
+            return {"ok": False, "error": "非法批次号"}
+        bdir = ctx.quarantine_dir / batch_id
+        if not _under_dir(bdir, ctx.quarantine_dir):
+            return {"ok": False, "error": "非法批次路径"}
+        if batch_id not in {b["batch"] for b in batches}:
+            return {"ok": False, "error": "批次不存在"}
+        mf = bdir / "manifest.json"
+        if not mf.is_file():
+            return {"ok": False, "error": f"找不到批次 {batch_id} 的 manifest"}
+        manifest = json.loads(mf.read_text(encoding="utf-8"))
+        restored = failed = 0
+        failures = []
+        admin_entries = []
+        for e in manifest["entries"]:
+            if "error" in e and not e.get("still_quarantined"):
+                continue
+            src, dst = Path(e["src"]), Path(e["dst"])
+            if not dst.exists():
+                continue
+            if e.get("admin"):
+                admin_entries.append(e)
+                continue
+            try:
+                if src.exists():
+                    src = src.with_name(src.name + f".restored-{int(time.time())}")
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst), str(src))
+                restored += 1
+            except OSError as exc:
+                failed += 1
+                failures.append(f"{dst}：{exc}")
+                ctx.log(f"undo failed {dst} -> {src}: {exc}")
 
-    if admin_entries:
-        lines = []
-        for e in admin_entries:
-            src = Path(e["src"])
-            lines.append("mkdir -p " + _shq(src.parent))
-            lines.append("mv " + _shq(e["dst"]) + " " + _shq(src))
-            if e.get("uid") is not None:
-                lines.append("chown -R %d:%d %s" % (int(e["uid"]), int(e.get("gid", 0)), _shq(src)))
-        ok, err = _run_admin(" ; ".join(lines))
-        if ok:
-            restored += len(admin_entries)
-        else:
-            failed += len(admin_entries)
-            ctx.log(f"admin undo failed: {err}")
+        if admin_entries:
+            lines = []
+            for e in admin_entries:
+                src = Path(e["src"])
+                lines.append("mkdir -p " + _shq(src.parent))
+                lines.append("mv " + _shq(e["dst"]) + " " + _shq(src) + " || exit 1")
+                if e.get("uid") is not None:
+                    lines.append("chown -R %d:%d %s" % (int(e["uid"]), int(e.get("gid", 0)), _shq(src)))
+            ok, err = _run_admin(" && ".join(lines))
+            for e in admin_entries:
+                src, dst = Path(e["src"]), Path(e["dst"])
+                if ok and src.exists() and not dst.exists():
+                    restored += 1
+                else:
+                    failed += 1
+                    failures.append(f"{dst}：{err or '管理员操作失败'}")
+            if not ok:
+                ctx.log(f"admin undo failed: {err}")
 
-    batches = [b for b in batches if b["batch"] != batch_id]
-    ctx.save_batches(batches)
-    shutil.rmtree(bdir, ignore_errors=True)
-    ctx.log(f"undo {batch_id}: restored={restored} failed={failed}")
-    return {"ok": True, "restored": restored, "failed": failed}
+        if failed:
+            # C4：有失败就不删批次目录、不删批次记录，让用户能重试
+            manifest["last_undo"] = {"when": now_str(), "restored": restored,
+                                     "failed": failed, "failures": failures[:10]}
+            mf.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+            ctx.log(f"undo {batch_id} PARTIAL: restored={restored} failed={failed}")
+            return {"ok": False, "restored": restored, "failed": failed,
+                    "error": "部分文件没能恢复，批次已保留（可再试一次）；" + "；".join(failures[:3])}
+
+        batches = [b for b in batches if b["batch"] != batch_id]
+        ctx.save_batches(batches)
+        shutil.rmtree(bdir, ignore_errors=True)
+        ctx.log(f"undo {batch_id}: restored={restored} failed=0")
+        return {"ok": True, "restored": restored, "failed": 0}
 
 
 def purge_batch(ctx: Ctx, batch_id: str):
     """永久删除某一批隔离文件（用户主动确认，不可恢复）。"""
+    if not _batch_id_ok(batch_id):
+        return {"ok": False, "error": "非法批次号"}
     bdir = ctx.quarantine_dir / batch_id
+    if not _under_dir(bdir, ctx.quarantine_dir):
+        return {"ok": False, "error": "非法批次路径"}
     batches = ctx.batches()
     target = next((b for b in batches if b["batch"] == batch_id), None)
     if not bdir.exists() or target is None:
@@ -1113,7 +1244,9 @@ def notify(ctx: Ctx, title: str, msg: str):
     if not ctx.config.get("notify", True):
         return
     try:
-        script = f'display notification "{msg}" with title "{title}"'
+        def _esc(x):
+            return str(x).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+        script = f'display notification "{_esc(msg)}" with title "{_esc(title)}"'
         subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, timeout=10)
     except Exception:  # noqa: BLE001
         pass
@@ -1772,7 +1905,8 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
     </div>
   </div>
 
-<script>
+<script>window.__TOKEN = "__TOKEN__";</script>
+  <script>
 /* ============================ 状态 ============================ */
 const S = {
   tab: "clean",
@@ -2827,8 +2961,43 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # noqa: A003
         pass
 
+    token = None
+
     def _local(self):
         return self.client_address[0] in ("127.0.0.1", "::1")
+
+    def _port(self):
+        try:
+            return self.server.server_address[1]
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        port = self._port()
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        return host in allowed
+
+    def _origin_ok(self):
+        if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
+            return False
+        port = self._port()
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        if origin:
+            return origin in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        ref = self.headers.get("Referer") or ""
+        if ref:
+            return any(ref.startswith(x) for x in
+                       (f"http://127.0.0.1:{port}/", f"http://localhost:{port}/"))
+        return True
+
+    def _deny(self, why):
+        self.send_response(403)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        body = json.dumps({"ok": False, "error": why}, ensure_ascii=False).encode("utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -2848,11 +3017,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         if not self._local():
             self.send_error(403); return
+        if not self._host_ok() or not self._origin_ok():
+            self._deny("拒绝跨站/非本机请求"); return
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            data = json.dumps(build_page_data(self.ctx), ensure_ascii=False)
-            data = data.replace("</", "<\\/")
-            html = PAGE.replace("__DATA__", data)
+            html = PAGE.replace("__TOKEN__", self.token or "")
             self._send(html.encode("utf-8"))
         elif path == "/api/app-icon":
             from urllib.parse import parse_qs
@@ -2929,9 +3098,56 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def _self_uninstall(self):
+        """把 App 和后端目录一起移到隔离区，然后退出。"""
+        try:
+            app = Path.home() / "Applications/清理助手.app"
+            support = Path(__file__).resolve().parent
+            bid = _batch_id("self-uninstall")
+            bdir = self.ctx.quarantine_dir / bid
+            files = bdir / "files"
+            files.mkdir(parents=True, exist_ok=True)
+            entries = []
+            for src in (app, support):
+                try:
+                    if not Path(src).exists():
+                        continue
+                    dst = files / Path(src).name
+                    i = 1
+                    while dst.exists():
+                        dst = files / f"{Path(src).name}-{i}"
+                        i += 1
+                    shutil.move(str(src), str(dst))
+                    entries.append({"src": str(src), "dst": str(dst),
+                                    "size": 0, "is_dir": True})
+                except OSError as exc:  # noqa: BLE001
+                    self.ctx.log(f"self-uninstall move failed {src}: {exc}")
+            manifest = {"batch": bid, "when": now_str(), "kind": "self-uninstall",
+                        "label": "卸载清理助手", "entries": entries, "bytes": 0}
+            (bdir / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+            batches = self.ctx.batches()
+            batches.append({"batch": bid, "when": manifest["when"], "kind": "self-uninstall",
+                            "count": len(entries), "bytes": 0, "label": "卸载清理助手"})
+            self.ctx.save_batches(batches)
+            self.ctx.log(f"self-uninstall: moved {len(entries)} items -> {bdir}")
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.log(f"self-uninstall failed: {exc}")
+        try:
+            self.server.shutdown()
+        finally:
+            os._exit(0)
+
     def do_POST(self):  # noqa: N802
         if not self._local():
             self.send_error(403); return
+        if not self._host_ok() or not self._origin_ok():
+            self._deny("拒绝跨站/非本机请求"); return
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if not ctype.startswith("application/json"):
+            self._deny("Content-Type 必须是 application/json"); return
+        if self.token and self.headers.get("X-Cleaner-Token") != self.token:
+            self._deny("缺少或错误的客户端令牌"); return
         path = urlparse(self.path).path
         n = int(self.headers.get("Content-Length") or 0)
         try:
@@ -2984,6 +3200,10 @@ class Handler(BaseHTTPRequestHandler):
                 paths = []
                 for raw in payload.get("paths") or []:
                     pp = Path(str(raw)).expanduser()
+                    try:
+                        pp = pp.resolve()
+                    except OSError:
+                        pass
                     if pp.is_file() and not pp.is_symlink() and is_under(pp, [self.ctx.home]):
                         paths.append({"path": str(pp)})
                 if not paths:
@@ -3045,8 +3265,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve_review(ctx: Ctx, port=None, open_browser=True, scan_first=False):
+    global _SERVER_TOKEN
     port = port or int(ctx.config.get("review_port", 8890))
+    _SERVER_TOKEN = secrets.token_hex(16)
     Handler.ctx = ctx
+    Handler.token = _SERVER_TOKEN
     try:
         recover_incomplete(ctx)
     except Exception as exc:  # noqa: BLE001
@@ -3357,13 +3580,26 @@ def memsweep_toggle(ctx: Ctx, enabled: bool) -> dict:
     plist, _script, _log = _memsweep_paths(ctx)
     if not plist.exists():
         return {"ok": False, "error": "没有找到 memsweep 的 LaunchAgent"}
-    cmd = ["/bin/launchctl", "load" if enabled else "unload", "-w", str(plist)]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            return {"ok": False, "error": (r.stderr or r.stdout or "").strip()[:300]}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)}
+    label = ctx.config.get("memsweep_label") or MEMS_WEEP_LABEL
+    uid = os.getuid()
+    domain = f"gui/{uid}"
+    cmds = []
+    if enabled:
+        cmds = [["/bin/launchctl", "bootout", f"{domain}/{label}"],
+                ["/bin/launchctl", "bootstrap", domain, str(plist)],
+                ["/bin/launchctl", "enable", f"{domain}/{label}"]]
+    else:
+        cmds = [["/bin/launchctl", "bootout", f"{domain}/{label}"]]
+    err = ""
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0 and cmd[1] == "bootstrap":
+                err = (r.stderr or r.stdout or "").strip()[:300]
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+    if err:
+        return {"ok": False, "error": err}
     ctx.log(f"memsweep {'enabled' if enabled else 'disabled'}")
     return {"ok": True, "enabled": enabled}
 
@@ -3535,6 +3771,13 @@ def _organize_guard(base: Path, ctx: Ctx):
         raise RuntimeError("不能在隔离区里整理")
     if is_under(base, ctx.sensitive):
         raise RuntimeError("这是敏感目录，只做提示、不自动整理")
+    # H2：系统/应用目录禁止整理（否则可远程打散 ~/Library 配置）
+    blocked = [Path("/Library"), Path("/Applications"), Path("/System"),
+               Path("/usr"), Path("/bin"), Path("/sbin"), Path("/etc"),
+               ctx.home / "Library", ctx.home / "Applications"]
+    for b in blocked:
+        if _under_dir(base, b):
+            raise RuntimeError("不能整理系统/应用/Library 目录：%s" % base)
 
 
 def organize_plan(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
@@ -3613,9 +3856,12 @@ def organize_apply(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
     except Exception as exc:  # noqa: BLE001
         for e in done:
             try:
-                if Path(e["dst"]).exists():
-                    Path(e["src"]).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(e["dst"], e["src"])
+                if not Path(e["dst"]).exists():
+                    continue
+                if Path(e["src"]).exists():
+                    continue        # H7：避免把文件挪进同名目录
+                Path(e["src"]).parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(e["dst"], e["src"])
             except OSError:
                 pass
         return {"ok": False, "error": str(exc)}
@@ -4010,9 +4256,12 @@ def ai_archive(ctx: Ctx, paths) -> dict:
                 continue
             if not is_under(src, [ctx.home]):
                 continue
+            # H6：循环找不冲突的名字，避免静默覆盖
             dst = dest_root / src.name
-            if dst.exists():
-                dst = dst.with_name(f"{src.stem}-{int(time.time()*1000)%100000}{src.suffix}")
+            i = 1
+            while dst.exists():
+                dst = dest_root / f"{src.stem}-{i}{src.suffix}"
+                i += 1
             shutil.move(str(src), str(dst))
             entries.append({"src": str(src), "dst": str(dst),
                             "size": dst.stat().st_size})
@@ -4020,9 +4269,12 @@ def ai_archive(ctx: Ctx, paths) -> dict:
     except Exception as exc:  # noqa: BLE001
         for src, dst in moved:
             try:
-                if dst.exists():
-                    src.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(dst), str(src))
+                if not dst.exists():
+                    continue
+                if Path(src).exists():
+                    continue        # H7：原位置已有文件，不能把副本塞进其内部
+                Path(src).parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst), str(src))
             except OSError:
                 pass
         return {"ok": False, "error": str(exc)}
@@ -4267,7 +4519,7 @@ def _dir_size_no_protected(p) -> int:
     try:
         for dirpath, dirnames, filenames in os.walk(p):
             dirnames[:] = [d for d in dirnames
-                           if not d.endswith((".photoslibrary", ".photolibrary"))]
+                           if not d.lower().endswith((".photoslibrary", ".photolibrary"))]
             for fn in filenames:
                 try:
                     total += os.path.getsize(os.path.join(dirpath, fn))
@@ -4280,7 +4532,7 @@ def _dir_size_no_protected(p) -> int:
 
 def _has_photos_library(home: Path) -> bool:
     try:
-        return any(d.endswith(".photoslibrary")
+        return any(d.lower().endswith((".photoslibrary", ".photolibrary"))
                    for d in os.listdir(home / "Pictures"))
     except OSError:
         return False
@@ -4372,6 +4624,14 @@ def list_installed_apps(ctx=None) -> list:
     return apps
 
 
+def glob_escape(s: str) -> str:
+    try:
+        import glob as _g
+        return _g.escape(s)
+    except Exception:  # noqa: BLE001
+        return re.sub(r"([*?\[\]])", r"\\\1", s)
+
+
 def _app_bundle_info_fast(app: Path) -> dict:
     info = _read_app_info(app)
     bid = (info.get("CFBundleIdentifier") or "").strip()
@@ -4412,6 +4672,8 @@ def find_app_leftovers(app_path: str, home=None) -> dict:
         raise RuntimeError("不是一个 App：%s" % app_path)
     info = _app_bundle_info(app)
     bid = info.get("bundle_id") or ""
+    if not re.match(r"^[A-Za-z0-9._-]{1,155}$", bid):
+        bid = ""                                    # H3：恶意 App 的 Bundle ID 不参与 glob/匹配
     name = info.get("name") or app.stem
     stem = app.stem
     names = {name, stem}
@@ -4471,7 +4733,16 @@ def find_app_leftovers(app_path: str, home=None) -> dict:
                     txt = e.read_text(errors="ignore")
                 except OSError:
                     txt = ""
-                if (bid and bid in txt) or any(n and n in txt for n in names):
+                def _name_hit(t: str, n: str) -> bool:
+                    if not n:
+                        return False
+                    if bid and n == bid:
+                        return n in t
+                    if len(n) < 4:
+                        return False
+                    return re.search(r"(?<![A-Za-z0-9])" + re.escape(n) + r"(?![A-Za-z0-9])",
+                                     t, re.I) is not None
+                if (bid and re.search(r"(?<![A-Za-z0-9.])" + re.escape(bid) + r"(?![A-Za-z0-9.])", txt)) or any(_name_hit(txt, n) for n in names):
                     match, why = True, "启动项里引用了这个 App"
             if match:
                 conf = "name" if "名称一致" in why else "bundleid"
@@ -4479,11 +4750,11 @@ def find_app_leftovers(app_path: str, home=None) -> dict:
 
     # 额外的通配：缓存 / 日志 / cookie 常见变体
     for pat, kind, why in (
-        ("Library/Caches/%s*" % (bid or "__none__"), "缓存", "缓存目录名以 Bundle ID 开头"),
-        ("Library/Cookies/%s*" % (bid or "__none__"), "Cookie", "Cookie 以 Bundle ID 开头"),
-        ("Library/HTTPStorages/%s*" % (bid or "__none__"), "网页存储", "WebStorage 以 Bundle ID 开头"),
-        ("Library/LaunchAgents/*%s*.plist" % (bid or "__none__"), "后台启动项", "启动项名含 Bundle ID"),
-        ("Library/Group Containers/*%s*" % (bid or "__none__"), "共享容器", "共享容器名含 Bundle ID"),
+        ("Library/Caches/%s*" % (glob_escape(bid) or "__none__"), "缓存", "缓存目录名以 Bundle ID 开头"),
+        ("Library/Cookies/%s*" % (glob_escape(bid) or "__none__"), "Cookie", "Cookie 以 Bundle ID 开头"),
+        ("Library/HTTPStorages/%s*" % (glob_escape(bid) or "__none__"), "网页存储", "WebStorage 以 Bundle ID 开头"),
+        ("Library/LaunchAgents/*%s*.plist" % (glob_escape(bid) or "__none__"), "后台启动项", "启动项名含 Bundle ID"),
+        ("Library/Group Containers/*%s*" % (glob_escape(bid) or "__none__"), "共享容器", "共享容器名含 Bundle ID"),
     ):
         for m in _glob.glob(str(hbase / pat)):
             consider(Path(m), kind, why, False, "bundleid")
@@ -4514,6 +4785,11 @@ def uninstall_app(ctx, app_path: str, selected_paths: list, include_app: bool = 
         raise RuntimeError("这个 App 是当前助手正在用的，不能在这里卸载")
     if app.resolve() == (ctx.home / "Applications/清理助手.app").resolve():
         raise RuntimeError("卸载清理助手请用「关于」页的「卸载清理助手」")
+    # H5：硬拒绝清单不因 force 放宽
+    hard_block_names = {"Safari.app", "Utilities", "System Settings.app"}
+    hard_block_bids = {"com.apple.safari", "com.apple.systempreferences"}
+    if app.name in hard_block_names or info["bundle_id"].lower() in hard_block_bids:
+        raise RuntimeError("这是系统核心组件，清理助手不提供卸载")
     if info["system"] and not force:
         raise RuntimeError("这是 Apple 自带 App，需要二次确认（force）")
 
@@ -4522,12 +4798,16 @@ def uninstall_app(ctx, app_path: str, selected_paths: list, include_app: bool = 
         entries.append({"path": str(app), "size": info["size"]})
     for raw in selected_paths or []:
         p = Path(raw).expanduser()
+        try:
+            p = p.resolve()
+        except OSError:
+            pass
         if not p.exists():
             continue
-        # 安全检查：只允许 home 与 /Library 下、且不是 app 本身
+        # 安全检查：只允许 home 与 /Library 下、且不是 app 本身（先 resolve 再判定，C3）
         if not (is_under(p, [ctx.home]) or is_under(p, [Path("/Library")])):
             raise RuntimeError("拒绝卸载系统路径：%s" % p)
-        if p.resolve() == app:
+        if p == app:
             continue
         entries.append({"path": str(p), "size": _du_size(p)})
 
@@ -4553,24 +4833,18 @@ def install_launchd(ctx: Ctx, hour=3, minute=30):
     py = sys.executable
     script = str(Path(__file__).resolve())
     state = ctx.state_dir
-    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>{LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key><array>
-    <string>{py}</string><string>{script}</string><string>scan</string>
-  </array>
-  <key>StartCalendarInterval</key><dict>
-    <key>Hour</key><integer>{hour}</integer>
-    <key>Minute</key><integer>{minute}</integer>
-  </dict>
-  <key>RunAtLoad</key><false/>
-  <key>StandardOutPath</key><string>{state}/launchd.log</string>
-  <key>StandardErrorPath</key><string>{state}/launchd.log</string>
-</dict></plist>
-"""
+    hour = max(0, min(23, int(hour)))
+    minute = max(0, min(59, int(minute)))
+    data = {
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": [py, script, "scan"],
+        "StartCalendarInterval": {"Hour": hour, "Minute": minute},
+        "RunAtLoad": False,
+        "StandardOutPath": str(state / "launchd.log"),
+        "StandardErrorPath": str(state / "launchd.log"),
+    }
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(xml, encoding="utf-8")
+    p.write_bytes(plistlib.dumps(data))
     uid = os.getuid()
     for cmd in (["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
                 ["launchctl", "bootstrap", f"gui/{uid}", str(p)],
