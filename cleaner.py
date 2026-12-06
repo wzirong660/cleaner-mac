@@ -93,16 +93,9 @@ def _norm_path_cached(s: str) -> str:
 
 
 def is_under(path: Path, prefixes) -> bool:
-    s = str(path)
-    # 快路径：不含 .. 时先做字符串比较；但最终必须用归一化结果确认，避免 `..` 穿透
-    if ".." not in s:
-        for pre in prefixes:
-            if not pre:
-                continue
-            p = str(pre)
-            if s == p or s.startswith(p + os.sep):
-                return True
-    rs = _norm_path_cached(s)
+    # 必须用归一化结果判定（realpath + NFD + casefold）：
+    # 纯字符串比较会被 `..` 和「符号链接父目录」绕过（C3）。
+    rs = _norm_path_cached(str(path))
     for pre in prefixes:
         if not pre:
             continue
@@ -118,16 +111,6 @@ def _under_dir(path, root) -> bool:
     return a == b or a.startswith(b + os.sep)
 
 
-def safe_rmtree(p: Path) -> None:
-    """只允许删除隔离区里的东西。"""
-    p = p.resolve()
-    if str(p).startswith(str(QUARANTINE_DIR.resolve())) and p != QUARANTINE_DIR.resolve():
-        shutil.rmtree(p, ignore_errors=True)
-
-
-# --------------------------------------------------------------------------
-# 配置与状态
-# --------------------------------------------------------------------------
 DEFAULT_CONFIG = {
     "_说明": "roots 决定扫描范围；prune 目录整个跳过；sensitive 目录只进待确认且标敏感；阈值单位见名字。",
     "roots": ["~"],
@@ -869,15 +852,15 @@ def quarantine_batch(ctx: Ctx, entries, kind="manual", label=""):
         bdir = None
         files_dir = None
         for _attempt in range(3):
-            bid = _batch_id(kind)
-            bdir = ctx.quarantine_dir / bid
+            cand = _batch_id(kind)
+            cand_dir = ctx.quarantine_dir / cand / "files"
             try:
-                files_dir = bdir / "files"
-                files_dir.mkdir(parents=True, exist_ok=False)   # 冲突必须硬失败，不能复用目录
-                break
+                cand_dir.mkdir(parents=True, exist_ok=False)   # 冲突必须硬失败，不能复用目录
             except FileExistsError:
                 continue
-        if bdir is None or files_dir is None:
+            bid, bdir, files_dir = cand, cand_dir.parent, cand_dir
+            break
+        if files_dir is None:
             return {"batch": "", "error": "无法创建隔离批次目录", "count": 0, "bytes": 0}
 
         journal = {"batch": bid, "when": now_str(), "kind": kind, "label": label, "planned": []}
@@ -3100,38 +3083,51 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def _self_uninstall(self):
-        """把 App 和后端目录一起移到隔离区，然后退出。"""
+        """把 App（或 App Support 目录）移到隔离区，然后退出。"""
         try:
-            app = Path.home() / "Applications/清理助手.app"
-            support = Path(__file__).resolve().parent
-            bid = _batch_id("self-uninstall")
-            bdir = self.ctx.quarantine_dir / bid
-            files = bdir / "files"
-            files.mkdir(parents=True, exist_ok=True)
-            entries = []
-            for src in (app, support):
-                try:
-                    if not Path(src).exists():
-                        continue
-                    dst = files / Path(src).name
-                    i = 1
-                    while dst.exists():
-                        dst = files / f"{Path(src).name}-{i}"
-                        i += 1
-                    shutil.move(str(src), str(dst))
-                    entries.append({"src": str(src), "dst": str(dst),
-                                    "size": 0, "is_dir": True})
-                except OSError as exc:  # noqa: BLE001
-                    self.ctx.log(f"self-uninstall move failed {src}: {exc}")
-            manifest = {"batch": bid, "when": now_str(), "kind": "self-uninstall",
-                        "label": "卸载清理助手", "entries": entries, "bytes": 0}
-            (bdir / "manifest.json").write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-            batches = self.ctx.batches()
-            batches.append({"batch": bid, "when": manifest["when"], "kind": "self-uninstall",
-                            "count": len(entries), "bytes": 0, "label": "卸载清理助手"})
-            self.ctx.save_batches(batches)
-            self.ctx.log(f"self-uninstall: moved {len(entries)} items -> {bdir}")
+            here = Path(__file__).resolve()
+            app_bundle = None
+            for parent in here.parents:
+                if parent.suffix == ".app":
+                    app_bundle = parent
+                    break
+            targets = []
+            if app_bundle is not None:
+                targets = [app_bundle]                     # H1：从脚本位置反推 .app
+            else:
+                candidates = [Path.home() / "Applications/清理助手.app",
+                              Path("/Applications/清理助手.app"),
+                              here.parent]
+                targets = [c for c in candidates if c.exists()]
+            with _QUARANTINE_LOCK:
+                bid = _batch_id("self-uninstall")
+                bdir = self.ctx.quarantine_dir / bid
+                files = bdir / "files"
+                files.mkdir(parents=True, exist_ok=False)
+                entries = []
+                for src in targets:
+                    try:
+                        if not src.exists():
+                            continue
+                        dst = files / src.name
+                        i = 1
+                        while dst.exists():
+                            dst = files / f"{src.name}-{i}"
+                            i += 1
+                        shutil.move(str(src), str(dst))
+                        entries.append({"src": str(src), "dst": str(dst),
+                                        "size": 0, "is_dir": True})
+                    except OSError as exc:  # noqa: BLE001
+                        self.ctx.log(f"self-uninstall move failed {src}: {exc}")
+                manifest = {"batch": bid, "when": now_str(), "kind": "self-uninstall",
+                            "label": "卸载清理助手", "entries": entries, "bytes": 0}
+                (bdir / "manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+                batches = self.ctx.batches()
+                batches.append({"batch": bid, "when": manifest["when"], "kind": "self-uninstall",
+                                "count": len(entries), "bytes": 0, "label": "卸载清理助手"})
+                self.ctx.save_batches(batches)
+                self.ctx.log(f"self-uninstall: moved {len(entries)} items -> {bdir}")
         except Exception as exc:  # noqa: BLE001
             self.ctx.log(f"self-uninstall failed: {exc}")
         try:
@@ -3268,7 +3264,7 @@ class Handler(BaseHTTPRequestHandler):
 def serve_review(ctx: Ctx, port=None, open_browser=True, scan_first=False):
     global _SERVER_TOKEN
     port = int(port) if port is not None else int(ctx.config.get("review_port", 8890))
-    _SERVER_TOKEN = secrets.token_hex(16)
+    _SERVER_TOKEN = os.environ.get("CLEANER_TOKEN") or secrets.token_hex(16)
     Handler.ctx = ctx
     Handler.token = _SERVER_TOKEN
     try:
@@ -3897,9 +3893,17 @@ def organize_apply(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
 
 
 def organize_undo(ctx: Ctx, batch_id: str) -> dict:
-    mf = ctx.state_dir / "organize" / f"{batch_id}.json"
-    if not mf.is_file():
-        return {"ok": False, "error": "找不到这个整理批次"}
+    with _QUARANTINE_LOCK:
+        if not _batch_id_ok(batch_id):
+            return {"ok": False, "error": "非法批次号"}
+        known = {b["batch"] for b in organize_batches(ctx)}
+        if batch_id not in known:
+            return {"ok": False, "error": "批次不存在"}
+        mf = ctx.state_dir / "organize" / f"{batch_id}.json"
+        if not _under_dir(mf, ctx.state_dir / "organize"):
+            return {"ok": False, "error": "非法批次路径"}
+        if not mf.is_file():
+            return {"ok": False, "error": "找不到这个整理批次"}
     manifest = json.loads(mf.read_text(encoding="utf-8"))
     restored = failed = 0
     parents = set()
@@ -4266,6 +4270,10 @@ def ai_archive(ctx: Ctx, paths) -> dict:
     try:
         for raw in paths or []:
             src = Path(raw).expanduser()
+            try:
+                src = src.resolve()
+            except OSError:
+                pass
             if src.is_symlink() or not src.is_file():
                 continue
             if not is_under(src, [ctx.home]):
@@ -4311,9 +4319,17 @@ def ai_archive(ctx: Ctx, paths) -> dict:
 
 def ai_undo(ctx: Ctx, batch_id: str) -> dict:
     """撤销一次 AI 副产物归档。"""
-    mf = ctx.state_dir / "ai_archive" / f"{batch_id}.json"
-    if not mf.is_file():
-        return {"ok": False, "error": "找不到这个归档批次"}
+    with _QUARANTINE_LOCK:
+        if not _batch_id_ok(batch_id):
+            return {"ok": False, "error": "非法批次号"}
+        known = {b["batch"] for b in _load_json(_ai_batches_path(ctx), [])}
+        if batch_id not in known:
+            return {"ok": False, "error": "批次不存在"}
+        mf = ctx.state_dir / "ai_archive" / f"{batch_id}.json"
+        if not _under_dir(mf, ctx.state_dir / "ai_archive"):
+            return {"ok": False, "error": "非法批次路径"}
+        if not mf.is_file():
+            return {"ok": False, "error": "找不到这个归档批次"}
     manifest = json.loads(mf.read_text(encoding="utf-8"))
     restored = failed = 0
     parents = set()
@@ -4860,13 +4876,18 @@ def install_launchd(ctx: Ctx, hour=3, minute=30):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(plistlib.dumps(data))
     uid = os.getuid()
+    errors = []
     for cmd in (["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
                 ["launchctl", "bootstrap", f"gui/{uid}", str(p)],
                 ["launchctl", "enable", f"gui/{uid}/{LAUNCHD_LABEL}"]):
         try:
-            subprocess.run(cmd, capture_output=True, timeout=15)
-        except Exception:  # noqa: BLE001
-            pass
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if r.returncode != 0 and cmd[1] == "bootstrap":
+                errors.append((r.stderr or r.stdout or "").strip()[:200])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+    if errors:
+        raise RuntimeError("安装定时任务失败：" + "；".join(errors))
     return p
 
 

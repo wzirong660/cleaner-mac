@@ -497,6 +497,69 @@ class SecurityTests(Base):
             srv.server_close()
 
 
+class ReviewFixTests(Base):
+    def _file(self, name):
+        f = self.home / name
+        f.write_text("x")
+        return f
+
+    def test_三个undo端点都拒绝非法批次号(self):
+        (self.ctx.state_dir / "organize").mkdir(parents=True, exist_ok=True)
+        (self.ctx.state_dir / "ai_archive").mkdir(parents=True, exist_ok=True)
+        victim = self.ctx.state_dir / "victim.json"
+        victim.write_text(json.dumps({"entries": []}))
+        for fn in (m.undo_batch, m.organize_undo, m.ai_undo):
+            r = fn(self.ctx, "../../victim")
+            self.assertFalse(r.get("ok"), fn.__name__)
+        self.assertTrue(victim.exists(), "植入的 manifest 不应被消费")
+
+    def test_is_under_符号链接父目录不可绕过(self):
+        secret = self.tmp / "SECRET"
+        secret.mkdir()
+        (secret / "机密.md").write_text("s")
+        link = self.home / "link"
+        try:
+            link.symlink_to(secret)
+        except OSError:
+            self.skipTest("无法创建符号链接")
+        self.assertFalse(m.is_under(link / "机密.md", [self.home]))
+
+    def test_批次号连续冲突时不覆盖已有manifest(self):
+        frozen = "manual-FROZEN"
+        pre = self.quarantine / frozen / "files"
+        pre.mkdir(parents=True)
+        keep = pre.parent / "manifest.json"
+        keep.write_text('{"entries":[{"src":"KEEP"}]}')
+        orig = m._batch_id
+        m._batch_id = lambda kind: frozen
+        try:
+            r = m.quarantine_batch(self.ctx, [{"path": str(self._file("c.txt"))}])
+        finally:
+            m._batch_id = orig
+        self.assertTrue(r.get("error"), r)
+        self.assertIn("KEEP", keep.read_text(), "已有 manifest 不能被覆盖")
+
+    def test_外壳令牌与后端令牌一致(self):
+        import http.server
+        old_env = os.environ.get("CLEANER_TOKEN")
+        old_serve = http.server.ThreadingHTTPServer.serve_forever
+        old_token = getattr(m.Handler, "token", None)
+        try:
+            os.environ["CLEANER_TOKEN"] = "shelltoken"
+            http.server.ThreadingHTTPServer.serve_forever = lambda self: None
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()):
+                m.serve_review(self.ctx, port=0, open_browser=False)
+            self.assertEqual(m.Handler.token, "shelltoken")
+        finally:
+            if old_env is None:
+                os.environ.pop("CLEANER_TOKEN", None)
+            else:
+                os.environ["CLEANER_TOKEN"] = old_env
+            http.server.ThreadingHTTPServer.serve_forever = old_serve
+            m.Handler.token = old_token
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"
