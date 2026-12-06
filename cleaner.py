@@ -124,7 +124,8 @@ DEFAULT_CONFIG = {
         "~/Library/Mobile Documents",
         "~/.Trash",
         "~/清理隔离区",
-            ],
+        "~/Documents/deepseek-harness/default-workspace/cleaner",
+    ],
     "sensitive_prefixes": [
         "~/Documents/项目",
         "~/Documents/私密",
@@ -1687,7 +1688,16 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
           </div>
           <div class="note" id="memBreak" style="margin:0 0 8px">与「活动监视器」口径一致：已用 = App 内存 + 联动内存 + 压缩内存，不含已缓存文件。</div>
           <div id="memTop"><div class="empty">点「刷新」读取内存占用</div></div>
-          <div class="note" style="margin-top:8px">macOS 自己管理内存；「释放内存缓存」会强制清掉文件缓存，可能让部分 App 短暂变慢，通常不需要。</div>
+          <div class="mrow" id="msRow" style="border-top:1px solid var(--line2);margin-top:6px;padding-top:8px">
+            <span class="nm" id="msText">自动清理内存插件：检测中…</span>
+            <button class="btn sm" id="btnMsToggle" style="display:none">—</button>
+            <button class="btn sm" id="btnMsRun" style="display:none">立即清理</button>
+          </div>
+          <div class="note" style="margin-top:8px">
+            <b>已缓存文件是什么：</b>它们是文件内容在<b>物理内存</b>里的缓存（文件本身还在磁盘上），
+            属于内存的一部分，但内存紧张时系统会立刻回收，不会“占着不放”；所以它单独显示、不计入已用。
+            macOS 自己管理内存；「释放内存缓存」会强制清掉这些缓存，可能让部分 App 短暂变慢，通常不需要。
+          </div>
         </div>
       </div>
 
@@ -1856,7 +1866,7 @@ function setTab(tab){
   if(tab==="uninstall"){ loadApps(); }
   if(tab==="harness"){ loadHarness(); }
   if(tab==="organize"){ loadOrgBatches(); }
-  if(tab==="storage"){ loadStorage(); loadMemory(); }
+  if(tab==="storage"){ loadStorage(); loadMemory(); loadMemsweep(); }
   if(tab==="about"){ loadPermission(); }
 }
 $$(".nav-btn").forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
@@ -2663,7 +2673,37 @@ async function loadMemory(){
     <div class="mrow"><span class="nm">${esc(x.name)}</span>
       <span class="v">${fmt(x.rss)}</span></div>`).join("") || `<div class="empty">读取不到进程占用</div>`;
 }
-$("#btnMemRefresh").onclick = () => loadMemory();
+async function loadMemsweep(){
+  const d = await api("/api/memsweep");
+  const txt = $("#msText"), tg = $("#btnMsToggle"), run = $("#btnMsRun");
+  if(!txt || !d) return;
+  if(!d.installed){
+    txt.textContent = "自动清理内存插件：未安装（可选，本机没有 memsweep）";
+    tg.style.display = "none"; run.style.display = "none";
+    return;
+  }
+  const mins = d.interval ? `每 ${Math.round(d.interval/60)} 分钟` : "未设置间隔";
+  const state = d.loaded ? (d.running ? "运行中" : "已启用") : "已停用";
+  const last = d.last_run ? ` · 最近运行 ${d.last_run}` : (d.last_time ? ` · 最近清理 ${d.last_time}` : "");
+  txt.textContent = `自动清理内存插件：${state} · ${mins}${last}`;
+  tg.textContent = d.loaded ? "停用" : "启用";
+  tg.style.display = ""; run.style.display = "";
+  tg.onclick = async () => {
+    const want = !d.loaded;
+    if(!await askConfirm(want ? "启用自动清理内存插件？\n会每 30 分钟清理一次可自愈的辅助进程。" : "停用自动清理内存插件？")) return;
+    const r = await api("/api/memsweep/toggle", {enabled: want});
+    toast(r.ok ? (want ? "已启用" : "已停用") : "操作失败：" + (r.error||""));
+    await loadMemsweep();
+  };
+  run.onclick = async () => {
+    if(!await askConfirm("立即运行一次内存清理？\n只会清理白名单里的可自愈辅助进程。", {ok:"立即清理"})) return;
+    toast("正在清理…");
+    const r = await api("/api/memsweep/run", {});
+    toast(r.ok ? "清理完成（日志已更新）" : "失败：" + (r.error||""));
+    await loadMemsweep();
+  };
+}
+$("#btnMemRefresh").onclick = () => { loadMemory(); loadMemsweep(); };
 $("#btnMemPurge").onclick = async () => {
   if(!await askConfirm("强制释放内存缓存？\n\nmacOS 通常不需要这样做；它会清掉文件缓存，可能让部分 App 短暂变慢。需要管理员密码。", {danger:true, ok:"仍要释放"})) return;
   toast("正在释放…（可能要输入管理员密码）");
@@ -2833,6 +2873,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(build_page_data(self.ctx))
         elif path == "/api/ping":
             self._json({"ok": True, "app": "cleaner"})
+        elif path == "/api/memsweep":
+            try:
+                self._json(memsweep_status(self.ctx))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
         elif path == "/api/memory":
             try:
                 self._json(memory_info(self.ctx))
@@ -2907,6 +2952,10 @@ class Handler(BaseHTTPRequestHandler):
                     res = purge_batch(self.ctx, payload["batch"])
                 else:
                     res = purge(self.ctx)
+            elif path == "/api/memsweep/toggle":
+                res = memsweep_toggle(self.ctx, bool(payload.get("enabled")))
+            elif path == "/api/memsweep/run":
+                res = memsweep_run(self.ctx)
             elif path == "/api/memory/purge":
                 res = memory_purge(self.ctx)
             elif path == "/api/harness/clean":
@@ -3065,9 +3114,10 @@ APP_DESC = {
                          "不建议删除，可能影响系统功能。", "unsafe"),
     "com.apple.dt.xcode": ("Xcode，Apple 的开发工具，通常占用很大空间。",
                            "不做开发可以删；以后要重装比较费时间。", "caution"),
-
+    "ai.deepseek.dsh.desktop.next": ("当前助手（DSH）运行的 App。",
+                                     "不要卸载，否则这个助手会停止工作。", "unsafe"),
     "local.cleaner.app": ("就是清理助手自己。",
-                          "请在「关于」页用「卸载清理助手」。", "unsafe"),
+                               "请在「关于」页用「卸载清理助手」。", "unsafe"),
     "com.microsoft.word": ("Microsoft Word，文档编辑软件。",
                            "需要看/编辑 Word 文档就保留；卸载后要重装 Office。", "caution"),
     "com.microsoft.powerpoint": ("Microsoft PowerPoint，演示文稿软件。",
@@ -3224,6 +3274,114 @@ def permission_status(ctx: Ctx) -> dict:
             "note": "照片图库会被跳过，不需要相册权限"}
 
 
+
+
+
+# --------------------------------------------------------------------------
+# 自动清理内存插件（memsweep）集成
+# --------------------------------------------------------------------------
+MEMS_WEEP_LABEL = "local.cleaner.memsweep"
+
+
+def _memsweep_paths(ctx: Ctx):
+    home = ctx.home
+    label = ctx.config.get("memsweep_label") or MEMS_WEEP_LABEL
+    plist = home / "Library/LaunchAgents" / (label + ".plist")
+    script = home / "Library/Application Support/memsweep/memsweep.py"
+    log = home / ".memsweep/memsweep.log"
+    return plist, script, log
+
+
+def _launchctl_loaded(label: str):
+    try:
+        out = subprocess.run(["/bin/launchctl", "list"], capture_output=True,
+                             text=True, timeout=10).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == label:
+                pid = parts[0]
+                return {"loaded": True, "running": pid != "-", "pid": pid}
+    except Exception:  # noqa: BLE001
+        pass
+    return {"loaded": False, "running": False, "pid": None}
+
+
+def memsweep_status(ctx: Ctx) -> dict:
+    plist, script, log = _memsweep_paths(ctx)
+    installed = plist.exists() or script.exists()
+    label = ctx.config.get("memsweep_label") or MEMS_WEEP_LABEL
+    st = {"ok": True, "installed": installed, "label": label,
+          "plist": str(plist), "script": str(script), "log": str(log),
+          "interval": None, "loaded": False, "running": False,
+          "last_lines": [], "last_time": "", "last_killed": None}
+    if plist.exists():
+        try:
+            import plistlib
+            data = plistlib.loads(plist.read_bytes())
+            st["interval"] = data.get("StartInterval")
+            st["run_at_load"] = bool(data.get("RunAtLoad"))
+        except Exception:  # noqa: BLE001
+            pass
+    st.update(_launchctl_loaded(label))
+    out_log = log.parent / "launchd.out.log"
+    if out_log.is_file():
+        try:
+            ol = out_log.read_text(encoding="utf-8", errors="ignore").splitlines()
+            import re as _re
+            for line in reversed(ol):
+                m = _re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+                if m:
+                    st["last_run"] = m.group(1)
+                    break
+        except OSError:
+            pass
+    if log.is_file():
+        try:
+            lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
+            st["last_lines"] = lines[-5:]
+            for line in reversed(lines):
+                if line.strip():
+                    st["last_time"] = line[:19]
+                    break
+            import re as _re
+            k = 0
+            for line in lines[-100:]:
+                if "killed" in line:
+                    k += 1
+            st["last_killed"] = k
+        except OSError:
+            pass
+    return st
+
+
+def memsweep_toggle(ctx: Ctx, enabled: bool) -> dict:
+    plist, _script, _log = _memsweep_paths(ctx)
+    if not plist.exists():
+        return {"ok": False, "error": "没有找到 memsweep 的 LaunchAgent"}
+    cmd = ["/bin/launchctl", "load" if enabled else "unload", "-w", str(plist)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            return {"ok": False, "error": (r.stderr or r.stdout or "").strip()[:300]}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    ctx.log(f"memsweep {'enabled' if enabled else 'disabled'}")
+    return {"ok": True, "enabled": enabled}
+
+
+def memsweep_run(ctx: Ctx) -> dict:
+    _plist, script, _log = _memsweep_paths(ctx)
+    if not script.is_file():
+        return {"ok": False, "error": "没有找到 memsweep.py"}
+    try:
+        r = subprocess.run(["/usr/bin/python3", str(script), "sweep", "--apply"],
+                           capture_output=True, text=True, timeout=180)
+        out = (r.stdout or "")[-500:]
+        ctx.log("memsweep run: " + out.replace("\n", " ")[:200])
+        return {"ok": r.returncode == 0, "output": out,
+                "error": None if r.returncode == 0 else (r.stderr or "")[-300:]}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
 
 
 # --------------------------------------------------------------------------

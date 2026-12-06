@@ -497,6 +497,13 @@ class SmartOrganizeTests(Base):
         self.assertTrue((d / "安装包" / "安装包.dmg").exists())
 
 
+class MemsweepTests(Base):
+    def test_未安装时状态(self):
+        d = m.memsweep_status(self.ctx)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["installed"])
+
+
 class MemoryTests(Base):
     def test_内存信息与活动监视器口径(self):
         d = m.memory_info(self.ctx)
