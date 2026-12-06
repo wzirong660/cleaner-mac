@@ -12,7 +12,7 @@
 |---|---|---|
 | ![清理](docs/screenshots/clean.png) | ![卸载](docs/screenshots/uninstall.png) | ![存储](docs/screenshots/storage.png) |
 
-> 截图取自 v2.4，v2.6 新增了 AI 工作台、整理、系统（内存）页面，最新截图见 docs/screenshots/ 更新说明。
+> 截图取自 v2.4，v2.7 新增了 AI 工作台、整理、系统（内存）页面，最新截图见 docs/screenshots/ 更新说明。
 
 ---
 
@@ -79,6 +79,16 @@ python3 cleaner.py doctor          # 权限诊断
 | `auto_apply_safe` | 是否自动隔离安全项（默认 `false`，只列出来让你确认） |
 | `review_port` | 本地端口（默认 8890） |
 | `dup_keep` | 重复文件保留策略：`newest` / `oldest` |
+
+
+## 安全加固（v2.7）
+
+- **隔离批次唯一**：uuid 后缀 + 全局锁，杜绝同秒两批互相覆盖
+- **撤销不销毁数据**：恢复失败时不删批次、不删记录，可重试
+- **路径归一化**：`..`/符号链接/大小写/Unicode 统一 realpath + NFD + casefold 校验
+- **本地 HTTP 防护**：Host/Origin/Sec-Fetch-Site 校验 + 随机客户端 token + 仅 `application/json`
+- **随机端口**：后端由内核分配端口（`--port 0`），外壳从日志读取
+- **原生外壳**：后端脚本打进 bundle（签名保护内）、后端身份+token 校验、stdin 管道看门狗、环境变量白名单、导航 origin 白名单、单实例
 
 ## 安全模型
 

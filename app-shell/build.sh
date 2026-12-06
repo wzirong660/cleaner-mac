@@ -8,6 +8,9 @@ swiftc -O -swift-version 5 "$HERE/CleanerApp.swift" \
   -o "$APP_DIR/Contents/MacOS/Cleaner" \
   -framework AppKit -framework WebKit
 cp "$HERE/Info.plist" "$APP_DIR/Contents/Info.plist"
+# 后端脚本放进 bundle（签名保护内，防止被本机进程篡改）
+[ -f "$HERE/../cleaner.py" ] && cp "$HERE/../cleaner.py" "$APP_DIR/Contents/Resources/cleaner.py"
+[ -f "$HERE/../icon.png" ] && cp "$HERE/../icon.png" "$APP_DIR/Contents/Resources/icon.png"
 [ -f "$HERE/AppIcon.icns" ] && cp "$HERE/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 # 默认临时签名（ad-hoc）：每次重新编译后 macOS 隐私权限需要重新授权。
 # 想跨更新保留权限：设置环境变量 CLEANER_SIGN_ID 为稳定的证书名，例如：

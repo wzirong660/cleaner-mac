@@ -1652,7 +1652,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.6 · 全部本地运行</div>
+      <div>v2.7 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -1838,7 +1838,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.6 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.7 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -3040,7 +3040,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             self._json(build_page_data(self.ctx))
         elif path == "/api/ping":
-            self._json({"ok": True, "app": "cleaner"})
+            self._json({"ok": True, "app": "cleaner",
+                        "token": os.environ.get("CLEANER_TOKEN", "")})
         elif path == "/api/memsweep":
             try:
                 self._json(memsweep_status(self.ctx))
@@ -3266,7 +3267,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve_review(ctx: Ctx, port=None, open_browser=True, scan_first=False):
     global _SERVER_TOKEN
-    port = port or int(ctx.config.get("review_port", 8890))
+    port = int(port) if port is not None else int(ctx.config.get("review_port", 8890))
     _SERVER_TOKEN = secrets.token_hex(16)
     Handler.ctx = ctx
     Handler.token = _SERVER_TOKEN
@@ -3275,6 +3276,19 @@ def serve_review(ctx: Ctx, port=None, open_browser=True, scan_first=False):
     except Exception as exc:  # noqa: BLE001
         ctx.log(f"recover failed: {exc}")
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    port = srv.server_address[1]
+    print(f"CLEANER_PORT={port}", flush=True)
+
+    # 父进程管道看门狗：外壳退出/被 SIGKILL 时 stdin 读到 EOF → 后端主动退出
+    if os.environ.get("CLEANER_WATCH_STDIN") == "1":
+        def _watch_stdin():
+            try:
+                sys.stdin.buffer.read(1)
+            except Exception:  # noqa: BLE001
+                pass
+            ctx.log("父进程管道已关闭，后端主动退出")
+            os._exit(0)
+        threading.Thread(target=_watch_stdin, daemon=True).start()
 
     parent_pid = None
     try:

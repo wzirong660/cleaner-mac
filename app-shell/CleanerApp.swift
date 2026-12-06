@@ -1,79 +1,72 @@
 // 清理助手 · 原生外壳（Swift + WKWebView）
-// 负责：启动本地 Python 后端 → 等就绪 → 原生窗口里显示界面 → 退出时关掉后端
+// 安全要点（对应外部代码审查 F1–F14）：
+//  - 后端脚本优先从 App Bundle Resources 读取（在签名保护内）
+//  - 随机端口（--port 0 由内核分配）+ 后端身份/令牌校验（防本机进程伪造）
+//  - stdin 管道看门狗（父进程死亡立即 EOF，防 PID 复用）
+//  - 环境变量白名单（不继承 PYTHONPATH 等）
+//  - 导航只允许本方 origin；跨站请求交给系统浏览器
+//  - 单实例保护；内容进程崩溃自动重载
 import AppKit
 import WebKit
 
-var PORT = 8890
-var BASE_URL = URL(string: "http://127.0.0.1:8890/")!
-
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
+                         WKUIDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var web: WKWebView!
     var backend: Process?
+    var backendPipe: Pipe?
+    var port = 0
+    var token = ""
     var ready = false
+    var restarting = false
+    var quitting = false
     var started = Date()
+    var pollTimer: Timer?
+    var watchdogTimer: Timer?
 
     let home = FileManager.default.homeDirectoryForCurrentUser
     var appSupport: URL { home.appendingPathComponent("Library/Application Support/副产物清理助手") }
-    var logURL: URL { appSupport.appendingPathComponent("state/native.log") }
+    var stateDir: URL { appSupport.appendingPathComponent("state") }
+    var logURL: URL { stateDir.appendingPathComponent("native.log") }
+    var baseURL: URL? { port > 0 ? URL(string: "http://127.0.0.1:\(port)/") : nil }
 
-    var watchdogTimer: Timer?
-    var restarting = false
-    var quitting = false
+    // MARK: - 生命周期
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        if let other = otherInstanceRunning() {
+            other.activate(options: [])
+            NSApp.terminate(nil)
+            return
+        }
+        try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
         buildMenu()
         buildWindow()
         showLoading("正在启动清理助手…")
-        PORT = pickPort(start: 8890)
-        BASE_URL = URL(string: "http://127.0.0.1:\(PORT)/")!
+        started = Date()
         startBackend()
         pollBackend()
-        Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.healthTick()
         }
     }
 
-    /// 找一个没被占用的端口（8890 起）
-    func pickPort(start: Int) -> Int {
-        for p in start...(start + 12) {
-            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(p)/api/ping")!)
-            req.timeoutInterval = 0.5
-            let sem = DispatchSemaphore(value: 0)
-            var occupied = false
-            URLSession.shared.dataTask(with: req) { data, resp, err in
-                if let http = resp as? HTTPURLResponse, http.statusCode == 200 { occupied = true }
-                else if err == nil, resp != nil { occupied = true }
-                sem.signal()
-            }.resume()
-            _ = sem.wait(timeout: .now() + 1.2)
-            if !occupied { return p }
-        }
-        return start
-    }
-
-    /// 后端健康检查：意外退出就自动重启一次
-    func healthTick() {
-        guard ready, !quitting, !restarting else { return }
-        if ping() { return }
-        restarting = true
-        showLoading("后端意外退出，正在重启…")
-        backend?.terminate()
-        startBackend()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self else { return }
-            self.ready = false
-            self.pollBackend()
-            self.restarting = false
-        }
-    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
         watchdogTimer?.invalidate()
+        pollTimer?.invalidate()
         shutDownBackend()
     }
+
+    func otherInstanceRunning() -> NSRunningApplication? {
+        let bid = Bundle.main.bundleIdentifier ?? "local.cleaner.app"
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+            .first { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+    }
+
+    // MARK: - 窗口
 
     func buildWindow() {
         let frame = NSRect(x: 0, y: 0, width: 1120, height: 760)
@@ -108,13 +101,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func showLoading(_ msg: String) {
+        let safe = msg.replacingOccurrences(of: "<", with: "&lt;")
         web.loadHTMLString("""
         <html><head><meta charset="utf-8"><style>
         body{margin:0;height:100vh;display:grid;place-items:center;background:#f4f1eb;color:#8a8278;
         font:14px -apple-system,'PingFang SC',sans-serif}
         .ring{width:28px;height:28px;border-radius:50%;border:3px solid #e7e1d5;border-top-color:#7a6244;
         margin:0 auto 14px;animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
-        </style></head><body><div style="text-align:center"><div class="ring"></div>\(msg)</div></body></html>
+        </style></head><body><div style="text-align:center"><div class="ring"></div>\(safe)</div></body></html>
         """, baseURL: nil)
     }
 
@@ -124,37 +118,139 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         <html><head><meta charset="utf-8"><style>
         body{margin:0;height:100vh;display:grid;place-items:center;background:#f4f1eb;color:#6b6257;
         font:14px -apple-system,'PingFang SC',sans-serif;padding:40px}
-        .box{max-width:520px;line-height:1.8}code{background:#efe9dd;padding:1px 5px;border-radius:4px;font-size:12px}
+        .box{max-width:560px;line-height:1.8}code{background:#efe9dd;padding:1px 5px;border-radius:4px;font-size:12px}
         </style></head><body><div class="box"><h2>启动失败</h2><p>\(safe)</p>
         <p>日志：<code>~/Library/Application Support/副产物清理助手/state/native.log</code></p></div></body></html>
         """, baseURL: nil)
     }
 
+    // MARK: - 后端
+
+    func backendScript() -> URL? {
+        if let bundled = Bundle.main.url(forResource: "cleaner", withExtension: "py") {
+            return bundled
+        }
+        let fallback = appSupport.appendingPathComponent("cleaner.py")
+        return FileManager.default.fileExists(atPath: fallback.path) ? fallback : nil
+    }
+
     func startBackend() {
-        if ping() { ready = true; return }
-        let script = appSupport.appendingPathComponent("cleaner.py")
-        guard FileManager.default.fileExists(atPath: script.path) else { showError("后端程序不存在"); return }
+        guard let script = backendScript() else { showError("找不到后端程序 cleaner.py"); return }
+        port = 0
+        ready = false
+        token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = ["-u", script.path, "review", "--port", "\(PORT)", "--no-open"]
-        var env = ProcessInfo.processInfo.environment
-        env["CLEANER_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
-        p.environment = env
+        p.arguments = ["-u", script.path,
+                       "--config", appSupport.appendingPathComponent("config.json").path,
+                       "--state-dir", stateDir.path,
+                       "review", "--port", "0", "--no-open"]
         p.currentDirectoryURL = appSupport
-        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(),
-                                                 withIntermediateDirectories: true)
+        p.environment = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": home.path,
+            "LANG": "zh_CN.UTF-8",
+            "TMPDIR": NSTemporaryDirectory(),
+            "CLEANER_PARENT_PID": String(ProcessInfo.processInfo.processIdentifier),
+            "CLEANER_TOKEN": token,
+            "CLEANER_WATCH_STDIN": "1",
+        ]
+        // 父进程写端保持打开；外壳退出/被杀 → 子进程 stdin EOF → 后端自行退出
+        let pipe = Pipe()
+        p.standardInput = pipe.fileHandleForReading
+        backendPipe = pipe
+
+        try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
         if let h = FileHandle(forWritingAtPath: logURL.path) {
             _ = try? h.seekToEnd()
-            p.standardOutput = h; p.standardError = h
+            p.standardOutput = h
+            p.standardError = h
         }
-        do { try p.run(); backend = p } catch { showError("无法启动后端：\(error.localizedDescription)") }
+        do {
+            try p.run()
+            backend = p
+        } catch {
+            showError("无法启动后端：\(error.localizedDescription)")
+        }
+    }
+
+    func readBackendPort() -> Int? {
+        guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return nil }
+        let pattern = try! NSRegularExpression(pattern: "CLEANER_PORT=(\\d+)")
+        let ns = text as NSString
+        let matches = pattern.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard let last = matches.last else { return nil }
+        return Int(ns.substring(with: last.range(at: 1)))
+    }
+
+    func ping() -> Bool {
+        guard let base = baseURL else { return false }
+        var ok = false
+        let sem = DispatchSemaphore(value: 0)
+        var req = URLRequest(url: base.appendingPathComponent("api/ping"))
+        req.timeoutInterval = 1
+        req.setValue(token, forHTTPHeaderField: "X-Cleaner-Token")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let d = data,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               (obj["ok"] as? Bool) == true,
+               (obj["app"] as? String) == "cleaner",
+               (obj["token"] as? String) == self.token {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2)
+        return ok
+    }
+
+    func pollBackend() {
+        if quitting { return }
+        if ready { return }
+        if Date().timeIntervalSince(started) > 25 {
+            showError("后端 25 秒内没有启动成功。")
+            return
+        }
+        if port == 0, let p = readBackendPort() { port = p }
+        if port > 0 && ping() {
+            ready = true
+            restarting = false
+            if let base = baseURL { web.load(URLRequest(url: base)) }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.pollBackend()
+        }
+    }
+
+    func healthTick() {
+        guard ready, !quitting, !restarting else { return }
+        if ping() { return }
+        restarting = true
+        showLoading("后端意外退出，正在重启…")
+        backendPipe = nil
+        if let p = backend, p.isRunning {
+            p.terminate()
+            let deadline = Date().addingTimeInterval(2)
+            while p.isRunning && Date() < deadline { usleep(100_000) }
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        }
+        backend = nil
+        started = Date()               // F2：重启必须重置启动计时
+        startBackend()
+        pollBackend()
     }
 
     func shutDownBackend() {
-        if let url = URL(string: "http://127.0.0.1:\(PORT)/api/quit") {
-            var req = URLRequest(url: url); req.httpMethod = "POST"
-            req.httpBody = Data("{}".utf8); req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        backendPipe = nil
+        if let base = baseURL {
+            var req = URLRequest(url: base.appendingPathComponent("api/quit"))
+            req.httpMethod = "POST"
+            req.httpBody = Data("{}".utf8)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(token, forHTTPHeaderField: "X-Cleaner-Token")
             let sem = DispatchSemaphore(value: 0)
             URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
             _ = sem.wait(timeout: .now() + 2)
@@ -167,30 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    func ping() -> Bool {
-        var ok = false
-        let sem = DispatchSemaphore(value: 0)
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(PORT)/api/ping")!)
-        req.timeoutInterval = 1
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            if let d = data, let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-               (o["ok"] as? Bool) == true { ok = true }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 2)
-        return ok
-    }
-
-    func pollBackend() {
-        if ready { web.load(URLRequest(url: BASE_URL)); return }
-        if Date().timeIntervalSince(started) > 60 { showError("后端 60 秒内没有启动成功。"); return }
-        if ping() {
-            ready = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.web.load(URLRequest(url: BASE_URL)) }
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.pollBackend() }
-    }
+    // MARK: - 菜单
 
     func buildMenu() {
         let mainMenu = NSMenu()
@@ -227,17 +300,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func showAbout() { js("setTab('about')") }
     @objc func goClean() { js("setTab('clean')") }
     @objc func goUninstall() { js("setTab('uninstall')") }
-    @objc func rescan() { js("(async()=>{toast('正在重新扫描…');await fetch('/api/scan',{method:'POST'});await loadState();})()") }
+    @objc func rescan() { js("(async()=>{toast('正在重新扫描…');await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json','X-Cleaner-Token':window.__TOKEN||''},body:'{}'});await loadState();})()") }
     @objc func openQuarantine() { NSWorkspace.shared.open(home.appendingPathComponent("清理隔离区")) }
     @objc func openDataDir() { NSWorkspace.shared.open(appSupport) }
-
     func js(_ code: String) { guard ready else { return }; web.evaluateJavaScript(code, completionHandler: nil) }
 
+    // MARK: - JS → 原生
+
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
-        if message.name == "quit" { DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { NSApp.terminate(nil) } }
+        guard message.name == "quit" else { return }
+        // F9：只接受本方 origin 的 quit
+        guard let url = message.frameInfo.request.url,
+              url.host == "127.0.0.1", url.port == port else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { NSApp.terminate(nil) }
     }
 
-    // ---------- JS alert / confirm / prompt → 原生弹窗 ----------
+    // MARK: - 导航
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
+        if url.absoluteString == "about:blank" { decisionHandler(.allow); return }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "http" && url.host == "127.0.0.1" && url.port == port {
+            decisionHandler(.allow); return
+        }
+        if scheme == "http" || scheme == "https" {
+            NSWorkspace.shared.open(url)
+        }
+        decisionHandler(.cancel)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if ready, let base = baseURL { webView.load(URLRequest(url: base)) }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if ready { showError("页面加载失败：\(error.localizedDescription)") }
+    }
+
+    // MARK: - JS 弹窗
+
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         let alert = NSAlert()
@@ -254,9 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.informativeText = message
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { resp in
-            completionHandler(resp == .alertFirstButtonReturn)
-        }
+        alert.beginSheetModal(for: window) { resp in completionHandler(resp == .alertFirstButtonReturn) }
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
@@ -273,17 +374,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.beginSheetModal(for: window) { resp in
             completionHandler(resp == .alertFirstButtonReturn ? field.stringValue : nil)
         }
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let url = navigationAction.request.url else { decisionHandler(.allow); return }
-        if url.scheme == "http" || url.scheme == "https" {
-            if url.host == "127.0.0.1" || url.host == "localhost" { decisionHandler(.allow) }
-            else { NSWorkspace.shared.open(url); decisionHandler(.cancel) }
-            return
-        }
-        decisionHandler(.allow)
     }
 }
 

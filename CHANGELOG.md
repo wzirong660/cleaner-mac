@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.7 — 2026-12-07
+
+- 安全加固：修复外部代码审查的 C1–C6 / H1–H8 全部 Critical/High
+- 原生外壳：随机端口、后端身份+token、stdin 看门狗、bundle 内后端、导航白名单、单实例
+- 测试：49 个（新增 7 个安全回归测试）
+
+
 ## v2.6 — 2026-12-06
 
 - AI 工作台：DSH/Codex/Claude Code/Cursor/Gemini CLI 检测与分类，会话仅展示
