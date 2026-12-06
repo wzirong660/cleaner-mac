@@ -8,9 +8,11 @@
 ![license](https://img.shields.io/badge/license-MIT-8f9a6b)
 ![tests](https://img.shields.io/badge/tests-18%20passing-3a7a4d)
 
-| 清理 | 卸载 | 存储 |
+| 清理 | 卸载 | AI 工作台 |
 |---|---|---|
 | ![清理](docs/screenshots/clean.png) | ![卸载](docs/screenshots/uninstall.png) | ![存储](docs/screenshots/storage.png) |
+
+> 截图取自 v2.4，v2.6 新增了 AI 工作台、整理、系统（内存）页面，最新截图见 docs/screenshots/ 更新说明。
 
 ---
 
@@ -84,6 +86,8 @@ python3 cleaner.py doctor          # 权限诊断
 - 白名单保护：`.db`/`.sqlite`/`.pem`/`.key`/`.app` 等永不作为清理候选；照片图库目录跳过
 - 需要管理员权限的系统 App 通过 `osascript ... with administrator privileges` 提权，移动后改回当前用户所有，撤销时恢复原属主
 - HTTP 服务只监听 `127.0.0.1`，无外部网络请求
+- 会话历史/凭据/运行时永不参与自动清理；AI 工具只允许清理 `safe` 级（缓存/日志）
+- 整理只处理所选文件夹的顶层文件，不递归、不碰隐藏文件；家目录/根目录/敏感目录会被拒绝
 
 ## 测试
 

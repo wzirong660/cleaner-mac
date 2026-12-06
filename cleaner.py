@@ -116,7 +116,7 @@ DEFAULT_CONFIG = {
     "roots": ["~"],
     "prune_names": [".git", ".svn", ".hg", "node_modules", ".venv", "venv",
                     "site-packages", "dist-packages", "miniconda3", "anaconda3",
-                    ".Trash", ".npm", ".conda", ".ssh", ".gnupg",
+                    ".Trash", ".npm", ".conda", ".dsh", ".ssh", ".gnupg",
                     ".cache", ".local", ".gradle", ".m2", ".cargo", ".rustup",
                     ".Trash", "Library"],
     "prune_prefixes": [
@@ -124,11 +124,10 @@ DEFAULT_CONFIG = {
         "~/Library/Mobile Documents",
         "~/.Trash",
         "~/清理隔离区",
-    ],
-    # 把你自己"只提醒、不自动清"的目录写在这里（示例）
+            ],
     "sensitive_prefixes": [
-        "~/Documents/私密",
         "~/Documents/项目",
+        "~/Documents/私密",
         "~/私人",
     ],
     "never_suffix": [".db", ".sqlite", ".db-wal", ".db-shm", ".pem", ".key",
@@ -157,11 +156,8 @@ DEFAULT_CONFIG = {
     "ai_md_name_hints": ["报告", "清单", "汇总", "总结", "分析", "记录", "方案", "计划",
                           "体检", "复检", "迁移", "草稿", "建议", "备忘", "复盘"],
     "review_port": 8890,
-    # 公开默认：只列出来让你确认，不自动隔离
-    "auto_apply_safe": False,
-    "notify": False,
-    # 受保护的 App 片段（bundle id 或名称包含即不可卸载）
-    "protected_apps": ["清理助手"],
+    "auto_apply_safe": True,
+    "notify": True,
 }
 
 
@@ -364,7 +360,7 @@ def _walk(ctx: Ctx):
                     if p.name == "__pycache__":
                         dirs.append(p)      # 记为可清理目录，不再深入
                         continue
-                    if p.name.endswith((".app", ".photoslibrary", ".framework", ".bundle")):
+                    if p.name.endswith((".app", ".photoslibrary", ".photolibrary", ".framework", ".bundle")):
                         continue
                     dirs.append(p)
                     rec(p, depth + 1)
@@ -1305,6 +1301,10 @@ button{font:inherit;cursor:pointer}
 .detail .actions{display:flex;gap:9px;align-items:center;margin-top:14px;flex-wrap:wrap}
 .hint{color:var(--mute);font-size:11.5px}
 
+/* 安全图例 */
+.legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;
+  color:var(--mute);margin:0 0 10px}
+.legend .safety{font-size:10.5px}
 /* 确认弹层 */
 .ask{position:fixed;inset:0;background:rgba(43,37,28,.34);backdrop-filter:blur(4px);
   display:flex;align-items:center;justify-content:center;z-index:120}
@@ -1376,6 +1376,74 @@ button{font:inherit;cursor:pointer}
 .toolrow .grow{flex:1}
 .btn.del{color:#a8513c;border-color:#eccfc5}
 .btn.del:hover{background:#fbeee9;border-color:#d9a99b}
+/* 整理页 */
+.orgbar{display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap}
+.orgpath{font-size:12px;color:var(--ink2);font-family:ui-monospace,Menlo,monospace;
+  background:var(--panel);border:1px solid var(--line2);border-radius:8px;padding:4px 10px;
+  max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chips{display:flex;gap:6px}
+.chip{border:1px solid var(--line);background:var(--card);color:var(--ink2);
+  border-radius:16px;padding:5px 12px;font-size:12px;cursor:pointer;transition:all .12s}
+.chip.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.chip:hover{border-color:var(--accent)}
+.ogroup{border-top:1px solid var(--line2);padding:7px 2px}
+.ogroup:first-child{border-top:0}
+.ogroup .gh{display:flex;align-items:center;gap:8px;font-size:12.5px}
+.ogroup .gh .f{font-weight:600;color:var(--ink)}
+.ogroup .gh .c{color:var(--mute);font-size:11.5px}
+.ogroup .gh .b{margin-left:auto;color:var(--ink2);font-variant-numeric:tabular-nums}
+.ogroup details{margin:4px 0 0 4px}
+.ogroup summary{cursor:pointer;font-size:11.5px;color:var(--accent);list-style:none}
+.ogroup summary::-webkit-details-marker{display:none}
+.ogroup .fl{font-size:11px;color:var(--mute);padding:2px 0 0 14px;line-height:1.7;
+  font-family:ui-monospace,Menlo,monospace}
+/* AI 副产物 */
+.aisec{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  box-shadow:var(--shadow);padding:14px 16px;margin-bottom:14px}
+.aihead{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.aihead .t{font-size:14px;font-weight:650;color:var(--ink)}
+.aihead .meta{font-size:11.5px;color:var(--mute)}
+.aibadge{display:inline-block;font-size:10.5px;padding:0 6px;border-radius:5px;margin-left:4px}
+.aibadge.read{background:#e5f0e6;color:#3a7a4d}
+.aibadge.unread{background:#f6ecd6;color:#8a6a1f}
+.airow{display:flex;align-items:center;gap:10px;padding:6px 2px;
+  border-top:1px solid var(--line2);font-size:12.5px}
+.airow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--ink2)}
+.airow .sz{width:80px;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink2)}
+.airow .dt{width:72px;text-align:right;font-size:11px;color:var(--mute)}
+.aiactions{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
+/* AI 工作台 */
+.hcard{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+  box-shadow:var(--shadow);padding:14px 16px;margin-bottom:12px}
+.hhead{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.hhead .nm{font-size:15px;font-weight:650;color:var(--ink)}
+.hhead .root{font-size:11.5px;color:var(--mute);font-family:ui-monospace,Menlo,monospace}
+.hhead .sz{font-size:13px;font-weight:600;color:var(--ink2);margin-left:auto;font-variant-numeric:tabular-nums}
+.hrow{display:flex;align-items:center;gap:10px;padding:6px 2px;border-top:1px solid var(--line2);font-size:12.5px}
+.hrow:first-child{border-top:0}
+.hrow .lb{width:104px;color:var(--ink)}
+.hrow .sz2{width:78px;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink2)}
+.hrow .why{flex:1;color:var(--mute);font-size:11.5px;line-height:1.5}
+.hrow.locked .lb{color:var(--mute)}
+.hsess{margin-top:8px;border-top:1px dashed var(--line2);padding-top:8px}
+.hsess summary{cursor:pointer;font-size:12px;color:var(--accent);list-style:none}
+.hsess summary::-webkit-details-marker{display:none}
+.hsess summary:before{content:"▸ ";color:var(--mute)}
+.hsess[open] summary:before{content:"▾ "}
+.hsess .srow{display:flex;gap:10px;padding:3px 6px 3px 14px;font-size:12px;color:var(--ink2)}
+.hsess .srow .n{flex:1;font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--mute)}
+.hsess .srow .v{font-variant-numeric:tabular-nums}
+.mrow{display:flex;align-items:center;gap:10px;padding:6px 2px;border-top:1px solid var(--line2);font-size:12.5px}
+.mrow:first-child{border-top:0}
+.mrow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink2)}
+.mrow .v{width:88px;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink2)}
+.hinfo{background:var(--panel);border:1px solid var(--line2);border-radius:9px;
+  padding:8px 11px;font-size:12px;color:var(--ink2);margin-bottom:12px;line-height:1.7}
+.safety.safe{background:#e5f0e6;color:#3a7a4d}
+.safety.review{background:#f6ecd6;color:#8a6a1f}
+.safety.rebuild{background:#e6ecf5;color:#4a6288}
+.safety.keep{background:#eeeae2;color:#8a8278}
 /* 存储页 */
 .storage{display:grid;grid-template-columns:260px 1fr;gap:18px;align-items:start}
 .donut-wrap{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
@@ -1440,7 +1508,9 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
     <nav>
       <button class="nav-btn active" data-tab="clean"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M14 3l7 7"/><path d="M11.5 5.5l7 7"/><path d="M12 11l-6 6-3 3 3-7 6-2z"/><path d="M4 21l2-2"/></svg></span><span class="lbl">清理</span><span class="n" id="navClean"></span></button>
       <button class="nav-btn" data-tab="uninstall"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/></svg></span><span class="lbl">卸载软件</span></button>
-      <button class="nav-btn" data-tab="storage"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 7c0-1.7 4-3 9-3s9 1.3 9 3-4 3-9 3-9-1.3-9-3z"/><path d="M3 7v10c0 1.7 4 3 9 3s9-1.3 9-3V7"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/></svg></span><span class="lbl">存储</span></button>
+      <button class="nav-btn" data-tab="harness"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M9 4h6"/><path d="M9 12h.01"/><path d="M15 12h.01"/><path d="M9 16h6"/></svg></span><span class="lbl">AI 工作台</span></button>
+      <button class="nav-btn" data-tab="organize"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M8 12h8"/><path d="M12 9v6"/></svg></span><span class="lbl">整理</span></button>
+      <button class="nav-btn" data-tab="storage"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 7c0-1.7 4-3 9-3s9 1.3 9 3-4 3-9 3-9-1.3-9-3z"/><path d="M3 7v10c0 1.7 4 3 9 3s9-1.3 9-3V7"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/></svg></span><span class="lbl">系统</span></button>
       <button class="nav-btn" data-tab="about"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5v.5"/></svg></span><span class="lbl">关于</span></button>
     </nav>
     <div class="sidebar-foot">
@@ -1449,7 +1519,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.4 · 全部本地运行</div>
+      <div>v2.6 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -1462,6 +1532,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
       <button class="btn sm" id="btnRescan" style="display:none">重新扫描</button>
       <button class="btn sm" id="btnRefreshApps" style="display:none">刷新列表</button>
       <button class="btn sm" id="btnRefreshStorage" style="display:none">刷新存储</button>
+      <button class="btn sm" id="btnRefreshHarness" style="display:none">重新检测</button>
     </div>
 
     <div id="prog"><i></i></div>
@@ -1476,7 +1547,14 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
           <div class="card"><div class="k">隔离区</div><div class="v" id="sQuar">—</div></div>
           <div class="card"><div class="k">扫描文件</div><div class="v" id="sFiles">—</div></div>
         </div>
-        <div class="note" style="margin:0 0 10px">看不懂某个文件？点条目下面的 <b>「这是什么？」</b> 看解释；「在 Finder 显示」可以直接查看原件。</div>
+        <div class="legend">
+          <span>安全等级：</span>
+          <span class="safety safe">可直接删</span>
+          <span class="safety review">看一眼再删</span>
+          <span class="safety risky">先确认</span>
+          <span class="safety none">不删只归档</span>
+          <span style="margin-left:6px">每项点「这是什么？能不能删？」有详细说明</span>
+        </div>
         <div class="toolrow">
           <input id="cleanSearch" class="search" placeholder="搜索路径或说明…">
           <select id="cleanSort" class="sel">
@@ -1494,6 +1572,13 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
 
       <!-- ================= 卸载软件 ================= -->
       <div class="panel" id="pan-uninstall">
+        <div class="legend">
+          <span>安全等级：</span>
+          <span class="safety safe">可以删</span>
+          <span class="safety caution">谨慎</span>
+          <span class="safety unsafe">不要删</span>
+          <span style="margin-left:6px">选中 App 后，右侧会显示「它是什么 / 能不能删 / 建议」</span>
+        </div>
         <div class="unwrap">
           <div class="applist">
             <div class="search"><input id="appSearch" placeholder="搜索应用…"></div>
@@ -1503,6 +1588,63 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
             <div class="empty">← 从左边选一个 App，查看它的残留文件</div>
           </div>
         </div>
+      </div>
+
+      <!-- ================= AI 工作台 ================= -->
+      <div class="panel" id="pan-harness">
+        <div class="aisec">
+          <div class="aihead">
+            <span class="t">AI 副产物（对话生成的文档）</span>
+            <span class="meta" id="aiSum">正在扫描…</span>
+            <span class="spacer"></span>
+            <button class="btn sm" id="btnAiSelectRead">全选已读</button>
+            <button class="btn sm" id="btnAiArchive">归档所选</button>
+            <button class="btn sm del" id="btnAiClean">清理所选</button>
+          </div>
+          <div id="aiFiles"><div class="empty">正在扫描 AI 副产物…</div></div>
+          <div class="note" style="margin-top:8px">
+            判断「已读」用 Finder 的「上次使用」记录（没有记录不代表没看过）；<b>归档</b> = 移到 <code>~/Documents/AI产物/归档/年-月/</code>（可撤销），
+            <b>清理</b> = 进隔离区（30 天内可撤销）。只处理文档，不碰代码和依赖。
+          </div>
+        </div>
+        <div class="cards">
+          <div class="card"><div class="k">检测到工具</div><div class="v" id="hTools">—</div></div>
+          <div class="card"><div class="k">可安全释放</div><div class="v" id="hSafe">—</div></div>
+          <div class="card"><div class="k">需确认</div><div class="v" id="hReview">—</div></div>
+          <div class="card"><div class="k">会重新下载</div><div class="v" id="hRebuild">—</div></div>
+        </div>
+        <div class="hinfo">只读预览：先看清 AI 工具留下的数据和安全等级。勾选清理、工作区产物下一步开放。<br>
+        会话历史和凭据标记为 <b>仅展示</b>，永远不会被清理。</div>
+        <div class="legend">
+          <span>安全等级：</span>
+          <span class="safety safe">可清</span>
+          <span class="safety review">需确认</span>
+          <span class="safety rebuild">会重下</span>
+          <span class="safety keep">仅展示🔒</span>
+        </div>
+        <div id="harnessTools"><div class="empty">正在检测…</div></div>
+      </div>
+
+      <!-- ================= 整理 ================= -->
+      <div class="panel" id="pan-organize">
+        <div class="orgbar">
+          <button class="btn primary" id="btnPickFolder">选择文件夹…</button>
+          <span class="orgpath" id="orgDir">未选择文件夹</span>
+          <span class="spacer"></span>
+          <div class="chips">
+            <button class="chip on" data-org-rule="smart">智能分类</button>
+            <button class="chip" data-org-rule="ext">按类型</button>
+            <button class="chip" data-org-rule="date">按日期</button>
+          </div>
+          <button class="btn" id="btnOrgPreview">预览</button>
+          <button class="btn primary" id="btnOrgOne">一键整理</button>
+        </div>
+        <div class="note" style="margin-bottom:10px">
+          推荐先从 <code>~/Downloads</code> 开始（最乱）。只移动该文件夹的顶层文件，不递归、不碰隐藏文件；
+          执行后显示在「整理记录」里，可撤销。敏感目录不会自动整理。
+        </div>
+        <div id="orgPlan"><div class="empty">选一个文件夹，点「预览」看看会怎么整理</div></div>
+        <div id="orgBatches"></div>
       </div>
 
       <!-- ================= 存储 ================= -->
@@ -1528,6 +1670,25 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
             <div class="note" style="margin-top:10px">统计方式：系统总容量来自磁盘，分类按目录体积（du）计算；「系统与其他」= 已用 − 已知分类之和。</div>
           </div>
         </div>
+
+        <!-- 内存 -->
+        <div class="cards" style="margin-top:16px">
+          <div class="card"><div class="k">物理内存</div><div class="v" id="memTotal">—</div></div>
+          <div class="card"><div class="k">已用内存</div><div class="v" id="memUsed">—</div></div>
+          <div class="card"><div class="k">已缓存文件</div><div class="v" id="memCached">—</div></div>
+          <div class="card"><div class="k">内存压力</div><div class="v" id="memPressure">—</div></div>
+        </div>
+        <div class="hcard">
+          <div class="hhead"><span class="nm">内存占用最高的 App</span>
+            <span class="root" id="memSwap">Swap —</span>
+            <span class="spacer" style="flex:1"></span>
+            <button class="btn sm" id="btnMemRefresh">刷新</button>
+            <button class="btn sm del" id="btnMemPurge">释放内存缓存（高级）</button>
+          </div>
+          <div class="note" id="memBreak" style="margin:0 0 8px">与「活动监视器」口径一致：已用 = App 内存 + 联动内存 + 压缩内存，不含已缓存文件。</div>
+          <div id="memTop"><div class="empty">点「刷新」读取内存占用</div></div>
+          <div class="note" style="margin-top:8px">macOS 自己管理内存；「释放内存缓存」会强制清掉文件缓存，可能让部分 App 短暂变慢，通常不需要。</div>
+        </div>
       </div>
 
       <!-- ================= 关于 ================= -->
@@ -1535,7 +1696,14 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.4 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.6 · 本地运行 · 无联网 · 无遥测</div>
+        <div class="hinfo" style="margin-top:12px" id="permAbout">
+          <b>权限</b><br>
+          <span id="permFolders">文件夹访问：检测中…</span><br>
+          完全磁盘访问：<span id="permStateAbout">检测中…</span><br>
+          <span class="hint">文件夹权限给过一次就记住了，不用重复给；只有「完全磁盘访问」在重新编译/移动 App 后会失效。照片图库会被跳过，不需要相册权限。</span><br>
+          <button class="btn sm" id="btnOpenFda">打开隐私设置</button>
+        </div>
           <div class="box">
             <b>安全模型</b>
             <ul>
@@ -1606,6 +1774,7 @@ const S = {
   cleanQ: "",
   cleanSort: "default",
   storage: null,
+  harness: null,
   storageAt: 0,
   data: null,        // /api/state
   selectedClean: new Set(),
@@ -1675,8 +1844,9 @@ function setTab(tab){
   $("#btnUndoLast").style.display = (tab==="clean" && (S.data?.quarantine||[]).length) ? "" : "none";
   $("#btnRefreshApps").style.display = tab==="uninstall" ? "" : "none";
   $("#btnRefreshStorage").style.display = tab==="storage" ? "" : "none";
+  $("#btnRefreshHarness").style.display = tab==="harness" ? "" : "none";
   $("#actionbar").classList.toggle("hidden", tab!=="clean");
-  const titles = {clean:"清理", uninstall:"卸载软件", storage:"存储", about:"关于"};
+  const titles = {clean:"清理", uninstall:"卸载软件", harness:"AI 工作台", organize:"整理", storage:"系统", about:"关于"};
   const st = $("#subtitle"); if(st) st.style.visibility = (tab==="clean") ? "visible" : "hidden";
   $("#title").textContent = titles[tab];
   if(tab==="clean"){
@@ -1684,7 +1854,10 @@ function setTab(tab){
     renderClean();
   }
   if(tab==="uninstall"){ loadApps(); }
-  if(tab==="storage"){ loadStorage(); }
+  if(tab==="harness"){ loadHarness(); }
+  if(tab==="organize"){ loadOrgBatches(); }
+  if(tab==="storage"){ loadStorage(); loadMemory(); }
+  if(tab==="about"){ loadPermission(); }
 }
 $$(".nav-btn").forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
 
@@ -1797,10 +1970,11 @@ function renderClean(){
       else if(S.cleanSort === "name") rows.sort((a,b)=>String(a.path).localeCompare(String(b.path),"zh"));
       for(const it of rows){
         const checked = S.selectedClean.has(it.id) ? "checked" : "";
+        const meta = KIND_META[it.kind] || KIND_META.safe;
         html += `<div class="row">
           <input type="checkbox" class="chk" data-id="${it.id}" ${checked}>
           <div class="body">
-            <div class="p">${esc(it.path)}${it.sensitive?'<span class="tag sens">敏感</span>':""}</div>
+            <div class="p"><span class="safety ${meta.s}">${meta.t}</span> ${esc(it.path)}${it.sensitive?'<span class="tag sens">敏感</span>':""}</div>
             <div class="why">${esc(it.reason)}</div>
             <div class="expl"><span class="more" data-expl="${it.id}">这是什么？能不能删？</span>
               <span class="reveal" data-reveal="${esc(it.path)}">在 Finder 显示</span></div>
@@ -2129,6 +2303,15 @@ const GUIDE = [
       <li>「同名匹配」的会标黄、默认不勾，避免误伤别的程序</li>
       <li>系统 App 也能卸载，会要求输入管理员密码，删完仍在隔离区可撤销</li>
     </ul>`},
+  {icon:"🤖", title:"AI 工作台：看明白 AI 留下的数据", desc:`
+    <p>自动识别 DSH / Codex CLI / Claude Code / Cursor / Gemini CLI，按类别统计体积。</p>
+    <ul>
+      <li>绿标「可清」：缓存、日志，删了会自动重建</li>
+      <li>黄标「需确认」：会话附件、工具输出，先看看再决定</li>
+      <li>蓝标「会重下」：运行时，删了下启动会重新下载</li>
+      <li>灰标「仅展示」：会话历史和凭据，<b>永远不会被清理</b></li>
+    </ul>
+    <div class="tip">顶部「AI 副产物」区可以归档或隔离对话产出的文档（md/pdf 等）；工具数据区当前是只读预览。不碰代码和依赖。</div>`},
   {icon:"💾", title:"存储页：一眼看清空间用在哪", desc:`
     <ul>
       <li>圆环图 + 分类列表：应用程序、资源库、图片、文稿…</li>
@@ -2179,6 +2362,244 @@ document.addEventListener("keydown", e => {
   if(e.key === "ArrowLeft") $("#guidePrev").click();
 });
 
+/* ============================ 整理 ============================ */
+let orgDirPath = localStorage.getItem("orgLastDir") || "", orgRule = "smart", orgPlanData = null;
+async function loadOrgBatches(){
+  const d = await api("/api/organize/batches");
+  if(!d || !d.ok) return;
+  const bs = d.batches || [];
+  const box = $("#orgBatches");
+  if(!box) return;
+  if(!bs.length){ box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="hcard" style="margin-top:14px"><div class="hhead"><span class="nm">整理记录</span>
+    <span class="root">${bs.length} 批</span></div>
+    ${bs.map(b=>`<div class="hrow"><span class="safety safe">已整理</span>
+      <span class="lb">${esc(b.count)} 项</span>
+      <span class="sz2">${human(b.bytes)}</span>
+      <span class="why">${esc(b.dir)} · ${esc(b.when)}</span>
+      <button class="btn sm" data-org-undo="${esc(b.batch)}">撤销</button></div>`).join("")}
+  </div>`;
+  box.onclick = async e => {
+    const b = e.target.closest("[data-org-undo]");
+    if(!b) return;
+    if(!await askConfirm("撤销这次整理？文件会全部移回原位。")) return;
+    const r = await api("/api/organize/undo", {batch: b.dataset.orgUndo});
+    toast(r.ok ? `已撤销，恢复 ${r.restored} 个文件` : "撤销失败：" + (r.error||""));
+    await loadOrgBatches();
+  };
+}
+async function pickOrgFolder(){
+  toast("请在弹窗里选择文件夹…");
+  const r = await api("/api/pick-folder", {});
+  if(!r || !r.ok){ toast("没有选择文件夹"); return; }
+  orgDirPath = r.dir; orgPlanData = null;
+  localStorage.setItem("orgLastDir", r.dir);
+  $("#orgDir").textContent = r.dir;
+  $("#orgPlan").innerHTML = `<div class="empty">已选择，点「预览」查看整理计划</div>`;
+}
+async function previewOrg(){
+  if(!orgDirPath){ toast("先点「选择文件夹」"); return; }
+  $("#orgPlan").innerHTML = `<div class="empty">正在生成计划…</div>`;
+  const d = await api(`/api/organize/plan?dir=${encodeURIComponent(orgDirPath)}&rule=${orgRule}`);
+  if(!d || !d.ok){
+    $("#orgPlan").innerHTML = `<div class="empty">预览失败：${esc(d&&d.error||"")}</div>`;
+    return;
+  }
+  orgPlanData = d;
+  if(!d.count){
+    $("#orgPlan").innerHTML = `<div class="hcard"><div class="empty">这个文件夹顶层没有需要整理的文件（隐藏文件和子文件夹会被跳过）</div></div>`;
+    return;
+  }
+  const groups = d.groups.map(g=>`
+    <div class="ogroup"><div class="gh"><span class="f">${esc(g.folder)}/</span>
+      <span class="c">${g.count} 个</span><span class="b">${human(g.bytes)}</span></div>
+      <details><summary>查看文件</summary>
+        ${g.files.map(f=>`<div class="fl">${esc(f)}</div>`).join("")}</details>
+    </div>`).join("");
+  $("#orgPlan").innerHTML = `<div class="hcard">
+    <div class="hhead"><span class="nm">整理计划</span>
+      <span class="root">${esc(d.dir)}</span>
+      <span class="sz">${d.count} 个文件 · ${human(d.bytes)}</span></div>
+    ${groups}
+    <div class="hrow" style="border-top:1px solid var(--line2);margin-top:6px;padding-top:8px">
+      <span class="why">将移动到 ${d.groups.length} 个子文件夹${d.skipped.length?"，跳过 "+d.skipped.length+" 个隐藏/特殊文件":""}</span>
+      <span class="spacer" style="flex:1"></span>
+      <button class="btn primary" id="btnOrgApply">执行整理</button>
+    </div>
+  </div>`;
+  $("#btnOrgApply").onclick = applyOrg;
+}
+async function applyOrg(){
+  if(!orgPlanData || !orgPlanData.count){ toast("没有可整理的文件"); return; }
+  if(!await askConfirm(`开始整理「${orgDirPath}」？\n${orgPlanData.count} 个文件会移进子文件夹，可撤销。`, {ok:"开始整理"})) return;
+  const d = await api("/api/organize/apply", {dir: orgDirPath, rule: orgRule});
+  toast(d.ok ? `已整理 ${d.count} 个文件（${human(d.bytes)}）` : "整理失败：" + (d.error||""));
+  orgPlanData = null;
+  $("#orgPlan").innerHTML = `<div class="empty">完成，点「预览」可再次整理</div>`;
+  await loadOrgBatches();
+}
+async function oneClickOrganize(){
+  if(!orgDirPath){
+    if(!await askConfirm("还没有选择文件夹，去选一个？", {ok:"选择文件夹"})) return;
+    await pickOrgFolder();
+    if(!orgDirPath) return;
+  }
+  if(!await askConfirm(`一键整理「${orgDirPath}」？\n会按智能分类把顶层文件移进子文件夹（可撤销）。`, {ok:"开始整理"})) return;
+  const d = await api("/api/organize/apply", {dir: orgDirPath, rule: "smart"});
+  toast(d.ok ? `已整理 ${d.count} 个文件（${human(d.bytes)}）` : "整理失败：" + (d.error||""));
+  orgPlanData = null;
+  $("#orgPlan").innerHTML = `<div class="empty">完成，可点「预览」查看，或在下方「整理记录」里撤销</div>`;
+  await loadOrgBatches();
+}
+$("#btnPickFolder").onclick = pickOrgFolder;
+$("#btnOrgOne").onclick = oneClickOrganize;
+$("#btnOrgPreview").onclick = previewOrg;
+$$("[data-org-rule]").forEach(b => b.onclick = () => {
+  orgRule = b.dataset.orgRule;
+  $$("[data-org-rule]").forEach(x => x.classList.toggle("on", x === b));
+  if(orgDirPath) previewOrg();
+});
+
+/* ============================ AI 副产物 ============================ */
+let aiFilesData = null;
+const aiSelected = new Set();
+
+async function loadAiArtifacts(force){
+  const d = await api("/api/ai-artifacts" + (force ? "?force=1" : ""));
+  if(!d || !d.ok){
+    $("#aiFiles").innerHTML = `<div class="empty">扫描失败：${esc(d&&d.error||"")}</div>`;
+    return;
+  }
+  aiFilesData = d;
+  aiSelected.clear();
+  const now = Date.now() / 1000;
+  for(const f of d.files){
+    const ageDays = (now - f.mtime) / 86400;
+    if(f.read && ageDays >= 3) aiSelected.add(f.path);   // 默认勾"已读且 3 天以上"
+  }
+  renderAiArtifacts();
+}
+function renderAiArtifacts(){
+  const d = aiFilesData;
+  if(!d) return;
+  $("#aiSum").textContent = `共 ${d.total} 个 · ${human(d.bytes)} · 有使用记录 ${d.read_count} / 无记录 ${d.total - d.read_count}`;
+  if(!d.files.length){
+    $("#aiFiles").innerHTML = `<div class="empty">没有找到 AI 生成的一次性文档（md/pdf 等）</div>`;
+    return;
+  }
+  $("#aiFiles").innerHTML = d.files.map(f => {
+    const dt = new Date(f.mtime * 1000);
+    const date = `${dt.getMonth()+1}-${String(dt.getDate()).padStart(2,"0")}`;
+    const checked = aiSelected.has(f.path) ? "checked" : "";
+    return `<div class="airow">
+      <input type="checkbox" class="ai-chk" data-path="${esc(f.path)}" ${checked}>
+      <span class="aibadge ${f.read ? "read" : "unread"}">${f.read ? "已读" : "无记录"}</span>
+      <span class="nm" title="${esc(f.display)}">${esc(f.display)}</span>
+      <span class="sz">${human(f.size)}</span>
+      <span class="dt">${date}</span>
+      <span class="reveal" data-reveal="${esc(f.path)}">显示</span>
+    </div>`;
+  }).join("");
+  $("#aiFiles").onclick = e => {
+    const cb = e.target.closest(".ai-chk");
+    if(cb){ cb.checked ? aiSelected.add(cb.dataset.path) : aiSelected.delete(cb.dataset.path); return; }
+    const rv = e.target.closest("[data-reveal]");
+    if(rv){ api("/api/reveal", {path: rv.dataset.reveal}); return; }
+  };
+}
+$("#btnAiSelectRead").onclick = () => {
+  if(!aiFilesData) return;
+  const now = Date.now() / 1000;
+  for(const f of aiFilesData.files){
+    if(f.read && (now - f.mtime) / 86400 >= 3) aiSelected.add(f.path);
+  }
+  renderAiArtifacts();
+};
+$("#btnAiArchive").onclick = async () => {
+  const paths = [...aiSelected];
+  if(!paths.length){ toast("先勾选要归档的文件"); return; }
+  if(!await askConfirm(`把 ${paths.length} 个文档归档到「AI产物/归档/年-月/」？\n文件还在，可撤销。`, {ok:"归档"})) return;
+  const r = await api("/api/ai-artifacts/archive", {paths});
+  toast(r.ok ? `已归档 ${r.count} 个（${human(r.bytes)}）→ ${r.dir}` : "归档失败：" + (r.error||""));
+  await loadAiArtifacts();
+};
+$("#btnAiClean").onclick = async () => {
+  const paths = [...aiSelected];
+  if(!paths.length){ toast("先勾选要清理的文件"); return; }
+  if(!await askConfirm(`把 ${paths.length} 个文档移到隔离区？\n30 天内都能撤销。`, {danger:true, ok:"移到隔离区"})) return;
+  const r = await api("/api/ai-artifacts/clean", {paths});
+  toast(r.ok ? `已隔离 ${r.count} 个（${human(r.bytes)}）` : "清理失败：" + (r.error||""));
+  await loadAiArtifacts();
+  await loadState();
+};
+
+/* ============================ AI 工作台 ============================ */
+const SAFETY_LABEL = {safe:"可清", review:"需确认", rebuild:"会重下", keep:"仅展示"};
+let harnessAt = 0;
+async function loadHarness(force){
+  if(!force && S.harness && Date.now() - harnessAt < 60000){ renderHarness(); return; }
+  $("#harnessTools").innerHTML = `<div class="empty">正在检测 AI 工具…</div>`;
+  const d = await api("/api/harness" + (force ? "?force=1" : ""));
+  if(!d || !d.ok){
+    $("#harnessTools").innerHTML = `<div class="empty">检测失败：${esc(d&&d.error||"")}</div>`;
+    return;
+  }
+  S.harness = d; harnessAt = Date.now();
+  renderHarness();
+  loadAiArtifacts();
+}
+function renderHarness(){
+  const d = S.harness; if(!d) return;
+  const installed = (d.tools || []).filter(t => t.installed);
+  const t = d.totals || {};
+  $("#hTools").textContent = installed.length;
+  $("#hSafe").textContent = human(t.safe || 0);
+  $("#hReview").textContent = human(t.review || 0);
+  $("#hRebuild").textContent = human(t.rebuild || 0);
+  if(!installed.length){
+    $("#harnessTools").innerHTML = `<div class="empty">没有检测到已知的 AI 工具（DSH / Codex CLI / Claude Code / Cursor / Gemini CLI）</div>`;
+    return;
+  }
+  $("#harnessTools").innerHTML = installed.map(tool => {
+    const rows = (tool.items || []).map(i => `
+      <div class="hrow ${i.safety === "keep" ? "locked" : ""}">
+        <span class="safety ${i.safety}">${SAFETY_LABEL[i.safety] || i.safety}</span>
+        <span class="lb">${esc(i.label)}</span>
+        <span class="sz2">${human(i.size)}</span>
+        <span class="why">${esc(i.why)}</span>
+        ${i.safety === "keep" ? '<span style="color:var(--mute)">🔒</span>' : ""}
+      </div>`).join("");
+    const sess = (tool.sessions || []).length ? `
+      <details class="hsess">
+        <summary>会话按工作区（仅展示）· ${tool.sessions.length} 个</summary>
+        ${tool.sessions.map(s => `
+          <div class="srow"><span class="n">${esc(s.name)}</span><span class="v">${human(s.size)}</span></div>`).join("")}
+      </details>` : "";
+    const safeItems = (tool.items || []).filter(i => i.safety === "safe" && i.size > 0);
+    const safeBytes = safeItems.reduce((a,b)=>a+b.size, 0);
+    const cleanBtn = safeItems.length
+      ? `<button class="btn sm" data-hclean="${esc(tool.id)}" data-hkeys="${esc(safeItems.map(i=>i.key).join(","))}">清理安全项（${human(safeBytes)}）</button>` : "";
+    return `<div class="hcard">
+      <div class="hhead"><span class="nm">${esc(tool.name)}</span>
+        <span class="root">${esc(tool.root)}</span>
+        <span class="sz">${human(tool.total)}</span> ${cleanBtn}</div>
+      <div class="hrows">${rows || '<div class="empty">无数据</div>'}</div>
+      ${sess}
+    </div>`;
+  }).join("");
+  $("#harnessTools").onclick = async e => {
+    const b = e.target.closest("[data-hclean]");
+    if(!b) return;
+    if(!await askConfirm("把缓存/日志等「可清」项移到隔离区？\n会话、凭据、运行时不会被清理，30 天内可撤销。", {ok:"清理安全项"})) return;
+    const keys = (b.dataset.hkeys || "").split(",").filter(Boolean);
+    const r = await api("/api/harness/clean", {tool: b.dataset.hclean, keys});
+    toast(r.ok ? `已清理 ${r.count} 项（${human(r.bytes)}）` : "失败：" + (r.error||""));
+    await loadHarness(true);
+    await loadState();
+  };
+}
+$("#btnRefreshHarness").onclick = () => { loadHarness(true); loadAiArtifacts(true); };
+
 /* ============================ 存储 ============================ */
 async function loadStorage(force){
   if(!force && S.storage && Date.now() - S.storageAt < 60000){ renderStorage(); return; }
@@ -2220,8 +2641,36 @@ function renderStorage(){
       <span class="nm">${esc(c.name)}</span>
       <span class="b"><i style="width:${pc.toFixed(1)}%;background:${c.color}"></i></span>
       <span class="v">${human(c.bytes)}</span><span class="pc">${pc.toFixed(1)}%</span></div>`;
-  }).join("");
+  }).join("") + (d.photos_skipped
+    ? `<div class="note" style="margin-top:8px">照片图库受系统保护，未计入统计（不会请求相册权限）</div>` : "");
 }
+async function loadMemory(){
+  const d = await api("/api/memory");
+  if(!d || !d.ok) return;
+  const G = 1024*1024*1024;
+  const fmt = b => b >= G ? (b/G).toFixed(1)+" GB" : (b/1048576).toFixed(0)+" MB";
+  $("#memTotal").textContent = fmt(d.total);
+  $("#memUsed").textContent = `${fmt(d.used)} · ${d.percent}%`;
+  $("#memCached").textContent = fmt(d.cached);
+  const br = $("#memBreak");
+  if(br) br.textContent = `App 内存 ${fmt(d.app)} · 联动内存 ${fmt(d.wired)} · 压缩内存 ${fmt(d.compressed)} · 空闲 ${fmt(d.free)} · Swap ${fmt(d.swap_used)}`;
+  const p = $("#memPressure");
+  const label = {normal:"正常 ●", warn:"偏高 ▲", critical:"紧张 ▲▲", unknown:"未知"}[d.pressure] || d.pressure;
+  p.textContent = label;
+  p.style.color = d.pressure==="normal" ? "#3a7a4d" : d.pressure==="unknown" ? "var(--mute)" : "#a8513c";
+  $("#memSwap").textContent = `Swap ${fmt(d.swap_used)} / ${fmt(d.swap_total)}`;
+  $("#memTop").innerHTML = (d.top||[]).map(x=>`
+    <div class="mrow"><span class="nm">${esc(x.name)}</span>
+      <span class="v">${fmt(x.rss)}</span></div>`).join("") || `<div class="empty">读取不到进程占用</div>`;
+}
+$("#btnMemRefresh").onclick = () => loadMemory();
+$("#btnMemPurge").onclick = async () => {
+  if(!await askConfirm("强制释放内存缓存？\n\nmacOS 通常不需要这样做；它会清掉文件缓存，可能让部分 App 短暂变慢。需要管理员密码。", {danger:true, ok:"仍要释放"})) return;
+  toast("正在释放…（可能要输入管理员密码）");
+  const r = await api("/api/memory/purge", {});
+  toast(r.ok ? "已释放内存缓存" : "失败：" + (r.error||""));
+  await loadMemory();
+};
 $("#btnRefreshStorage").onclick = () => loadStorage(true);
 $("#btnExportStorage").onclick = async () => {
   toast("正在生成图片…");
@@ -2230,6 +2679,20 @@ $("#btnExportStorage").onclick = async () => {
 };
 
 /* ============================ 关于 ============================ */
+async function loadPermission(){
+  const r = await api("/api/permission");
+  const el = $("#permStateAbout"), fe = $("#permFolders");
+  if(!el) return;
+  if(!r || !r.ok){ el.textContent = "检测失败"; return; }
+  el.textContent = r.fda === true ? "已授权 ✅" : r.fda === false ? "未授权（可选，需要更完整扫描时再开）" : "未知";
+  el.style.color = r.fda === true ? "#3a7a4d" : r.fda === false ? "#8a6a1f" : "var(--mute)";
+  if(fe && r.folders){
+    const mark = v => v === true ? "✅" : v === false ? "❌" : "—";
+    fe.textContent = `文件夹访问：桌面 ${mark(r.folders.desktop)} · 文稿 ${mark(r.folders.documents)} · 下载 ${mark(r.folders.downloads)}`;
+    fe.style.color = "var(--ink2)";
+  }
+}
+$("#btnOpenFda").onclick = async () => { await api("/api/open-settings", {pane: "fda"}); toast("已打开系统设置，把「清理助手」加进完全磁盘访问"); };
 $("#btnSelfUninstall").onclick = async () => {
   if(!await askConfirm("卸载清理助手？\nApp 和后端会一起移到隔离区，之后清空隔离区即可彻底删除。", {danger:true, ok:"确定卸载"})) return;
   await api("/api/self-uninstall",{});
@@ -2270,7 +2733,7 @@ document.addEventListener("keydown", e=>{
 /* 启动 */
 (async function(){
   const h = (location.hash||"").replace("#","");
-  setTab(["clean","uninstall","storage","about"].includes(h) ? h : "clean");
+  setTab(["clean","uninstall","harness","organize","storage","about"].includes(h) ? h : "clean");
   await loadState();
   S.booted = true;
   // 上次扫描超过 60 秒就在后台自动重扫一次
@@ -2280,6 +2743,7 @@ document.addEventListener("keydown", e=>{
       if(!g || (Date.now() - g.getTime()) > 60000) triggerScan();
     }
   }catch(e){}
+  if(orgDirPath){ const el = $("#orgDir"); if(el) el.textContent = orgDirPath; }
   // 第一次打开时自动弹出使用指引
   if(!localStorage.getItem("cleanerGuideSeen")){
     setTimeout(()=>{ if($("#guide").hidden) openGuide(0); }, 900);
@@ -2292,7 +2756,7 @@ document.addEventListener("keydown", e=>{
 })();
 window.addEventListener("hashchange", ()=>{
   const h = (location.hash||"").replace("#","");
-  if(["clean","uninstall","storage","about"].includes(h)) setTab(h);
+  if(["clean","uninstall","harness","organize","storage","about"].includes(h)) setTab(h);
 });
 </script>
 </body>
@@ -2369,6 +2833,40 @@ class Handler(BaseHTTPRequestHandler):
             self._json(build_page_data(self.ctx))
         elif path == "/api/ping":
             self._json({"ok": True, "app": "cleaner"})
+        elif path == "/api/memory":
+            try:
+                self._json(memory_info(self.ctx))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/organize/plan":
+            try:
+                from urllib.parse import parse_qs
+                qs = parse_qs(urlparse(self.path).query)
+                self._json(organize_plan(self.ctx, (qs.get("dir") or [""])[0],
+                                         (qs.get("rule") or ["ext"])[0]))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/organize/batches":
+            self._json({"ok": True, "batches": organize_batches(self.ctx)})
+        elif path == "/api/permission":
+            try:
+                self._json(permission_status(self.ctx))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/ai-artifacts":
+            try:
+                from urllib.parse import parse_qs
+                force = parse_qs(urlparse(self.path).query).get("force", ["0"])[0] == "1"
+                self._json(ai_artifacts(self.ctx, force=force))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/harness":
+            try:
+                from urllib.parse import parse_qs
+                force = parse_qs(urlparse(self.path).query).get("force", ["0"])[0] == "1"
+                self._json(harness_report(self.ctx, force=force))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
         elif path == "/api/storage":
             try:
                 self._json(storage_info(self.ctx))
@@ -2409,6 +2907,46 @@ class Handler(BaseHTTPRequestHandler):
                     res = purge_batch(self.ctx, payload["batch"])
                 else:
                     res = purge(self.ctx)
+            elif path == "/api/memory/purge":
+                res = memory_purge(self.ctx)
+            elif path == "/api/harness/clean":
+                res = harness_clean(self.ctx, payload.get("tool") or "",
+                                    payload.get("keys") or [])
+            elif path == "/api/organize/apply":
+                res = organize_apply(self.ctx, payload.get("dir") or "",
+                                     payload.get("rule") or "ext")
+            elif path == "/api/organize/undo":
+                res = organize_undo(self.ctx, payload.get("batch") or "")
+            elif path == "/api/pick-folder":
+                pth = pick_folder_dialog()
+                res = ({"ok": True, "dir": pth} if pth
+                       else {"ok": False, "error": "没有选择文件夹"})
+            elif path == "/api/open-settings":
+                pane = (payload.get("pane") or "fda").lower()
+                urls = {
+                    "fda": "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                    "security": "x-apple.systempreferences:com.apple.preference.security",
+                }
+                subprocess.run(["/usr/bin/open", urls.get(pane, urls["security"])],
+                               capture_output=True, timeout=10)
+                res = {"ok": True}
+            elif path == "/api/ai-artifacts/archive":
+                res = ai_archive(self.ctx, payload.get("paths") or [])
+            elif path == "/api/ai-artifacts/clean":
+                paths = []
+                for raw in payload.get("paths") or []:
+                    pp = Path(str(raw)).expanduser()
+                    if pp.is_file() and not pp.is_symlink() and is_under(pp, [self.ctx.home]):
+                        paths.append({"path": str(pp)})
+                if not paths:
+                    self._json({"ok": False, "error": "没有可清理的文件"}); return
+                batch = quarantine_batch(self.ctx, paths, kind="ai-doc",
+                                         label="AI 副产物清理")
+                res = ({"ok": False, "error": batch["error"]} if batch.get("error")
+                       else {"ok": True, "batch": batch["batch"],
+                             "count": batch.get("count", 0), "bytes": batch.get("bytes", 0)})
+            elif path == "/api/ai-artifacts/undo":
+                res = ai_undo(self.ctx, payload.get("batch") or "")
             elif path == "/api/reveal":
                 target = (payload.get("path") or "").strip()
                 if not target or not os.path.exists(target):
@@ -2527,6 +3065,7 @@ APP_DESC = {
                          "不建议删除，可能影响系统功能。", "unsafe"),
     "com.apple.dt.xcode": ("Xcode，Apple 的开发工具，通常占用很大空间。",
                            "不做开发可以删；以后要重装比较费时间。", "caution"),
+
     "local.cleaner.app": ("就是清理助手自己。",
                           "请在「关于」页用「卸载清理助手」。", "unsafe"),
     "com.microsoft.word": ("Microsoft Word，文档编辑软件。",
@@ -2556,6 +3095,8 @@ def app_description(bid: str, name: str = "") -> dict:
         return {"what": "Microsoft Office 组件。",
                 "advice": "还要编辑 Office 文档就保留；卸载后需重新安装。",
                 "safety": "caution"}
+    if n.lower().startswith("dsh"):
+        return {"what": "助手工具的运行 App。", "advice": "建议保留。", "safety": "caution"}
     return {"what": "第三方 App。", "advice": "确认不再使用后可卸载；残留会一起移到隔离区。",
             "safety": "safe"}
 
@@ -2628,6 +3169,758 @@ def app_icon_png(ctx: Ctx, app_path: str):
         return None
 
 
+
+# --------------------------------------------------------------------------
+# 权限状态（完全磁盘访问）
+# --------------------------------------------------------------------------
+def permission_status(ctx: Ctx) -> dict:
+    """检测完全磁盘访问 + 桌面/文稿/下载 的授权状态。"""
+    home = ctx.home
+
+    def can_list(p: Path):
+        try:
+            if not p.exists():
+                return None
+            with os.scandir(p) as it:
+                next(it, None)
+            return True
+        except PermissionError:
+            return False
+        except OSError:
+            return None
+
+    probes = [
+        home / "Library/Application Support/com.apple.TCC/TCC.db",
+        home / "Library/Mail",
+        home / "Library/Messages",
+    ]
+    granted = None
+    for p in probes:
+        try:
+            if not p.exists():
+                continue
+        except OSError:
+            pass
+        try:
+            if p.is_dir():
+                os.listdir(p)
+            else:
+                with open(p, "rb") as f:
+                    f.read(1)
+            granted = True
+            break
+        except PermissionError:
+            granted = False
+            break
+        except OSError:
+            continue
+    return {"ok": True, "fda": granted,
+            "folders": {
+                "desktop": can_list(home / "Desktop"),
+                "documents": can_list(home / "Documents"),
+                "downloads": can_list(home / "Downloads"),
+            },
+            "photos_needed": False,
+            "note": "照片图库会被跳过，不需要相册权限"}
+
+
+
+
+# --------------------------------------------------------------------------
+# 内存状态（只读）+ 高级操作
+# --------------------------------------------------------------------------
+def memory_info(ctx: Ctx) -> dict:
+    """内存状态：口径与「活动监视器」一致。
+    已用 = App 内存(匿名页) + 联动内存(wired) + 压缩内存；
+    缓存文件单独列出，不计入已用。"""
+    total = 0
+    try:
+        total = int(subprocess.run(["/usr/sbin/sysctl", "-n", "hw.memsize"],
+                                   capture_output=True, text=True, timeout=5).stdout.strip())
+    except Exception:  # noqa: BLE001
+        pass
+    page = 4096
+    st = {}
+    try:
+        out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            if "page size of" in line:
+                try:
+                    page = int(line.split("page size of")[1].split("bytes")[0].strip())
+                except Exception:
+                    pass
+            if ":" in line:
+                k, v = line.split(":", 1)
+                try:
+                    st[k.strip().strip('"')] = int(v.strip().rstrip("."))
+                except ValueError:
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+    app_mem = st.get("Anonymous pages", 0) * page
+    wired = st.get("Pages wired down", 0) * page
+    compressed = st.get("Pages occupied by compressor", 0) * page
+    cached = st.get("File-backed pages", 0) * page
+    free = (st.get("Pages free", 0) + st.get("Pages speculative", 0)) * page
+    used = app_mem + wired + compressed
+    percent = round(used / total * 100, 1) if total else 0
+    pressure = "unknown"
+    try:
+        out = subprocess.run(["/usr/bin/memory_pressure"], capture_output=True,
+                             text=True, timeout=8).stdout
+        import re as _re
+        m = _re.search(r"free percentage:\s*(\d+)%", out)
+        if m:
+            fp = int(m.group(1))
+            pressure = "normal" if fp >= 40 else ("warn" if fp >= 20 else "critical")
+    except Exception:  # noqa: BLE001
+        pass
+    swap_total = swap_used = 0
+    try:
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", "vm.swapusage"],
+                             capture_output=True, text=True, timeout=5).stdout
+        import re as _re
+        def _mb(m):
+            if not m:
+                return 0
+            return int(float(m.group(1)) * (1024 if m.group(2) == "G" else 1) * 1048576)
+        swap_total = _mb(_re.search(r"total = ([\d.]+)([MG])", out))
+        swap_used = _mb(_re.search(r"used = ([\d.]+)([MG])", out))
+    except Exception:  # noqa: BLE001
+        pass
+    top = []
+    try:
+        out = subprocess.run(["/bin/ps", "-Ao", "rss=,comm=", "-r"],
+                             capture_output=True, text=True, timeout=8).stdout
+        for line in out.splitlines()[:10]:
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            try:
+                rss = int(parts[0]) * 1024
+            except ValueError:
+                continue
+            top.append({"name": os.path.basename(parts[1]), "rss": rss})
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "total": total, "used": used, "free": free, "cached": cached,
+            "app": app_mem, "wired": wired, "compressed": compressed,
+            "percent": percent, "pressure": pressure,
+            "swap_total": swap_total, "swap_used": swap_used,
+            "top": top[:8], "generated": now_str()}
+
+
+def memory_purge(ctx: Ctx) -> dict:
+    """高级：强制释放文件缓存（会短暂影响性能，macOS 通常不需要）。"""
+    ok, err = _run_admin("/usr/bin/purge")
+    ctx.log(f"memory purge: {'ok' if ok else err}")
+    return {"ok": ok, "error": None if ok else err}
+
+
+# --------------------------------------------------------------------------
+# 整理：把任意文件夹里的文件按类型/日期归到子文件夹（可撤销）
+# --------------------------------------------------------------------------
+EXT_GROUPS = [
+    ("图片", {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".bmp", ".svg", ".tiff"}),
+    ("文档", {".md", ".txt", ".pdf", ".doc", ".docx", ".rtf", ".pages", ".epub"}),
+    ("表格", {".xls", ".xlsx", ".csv", ".numbers"}),
+    ("演示", {".ppt", ".pptx", ".key"}),
+    ("压缩包", {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz"}),
+    ("安装包", {".dmg", ".pkg", ".mpkg", ".iso"}),
+    ("音视频", {".mp3", ".m4a", ".wav", ".flac", ".aac", ".mp4", ".mov", ".mkv", ".avi"}),
+    ("代码", {".py", ".js", ".ts", ".sh", ".html", ".css", ".json", ".yaml", ".yml", ".toml"}),
+]
+
+
+_SCREEN_RE = None
+
+
+def _smart_category(name: str) -> str:
+    """把文件分到更贴近日常的类别：截图 / AI文档 / 文档 / 图片 / 音视频 / 压缩包 / 安装包 / 表格 / 演示 / 代码 / 其他。"""
+    import re as _re
+    n = name.lower()
+    if _re.match(r"^(screen shot|screenshot|截屏|屏幕快照|cleanshot)", n):
+        return "截图"
+    suf = Path(name).suffix.lower()
+    if suf in (".dmg", ".pkg", ".mpkg", ".iso"):
+        return "安装包"
+    if suf in (".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz"):
+        return "压缩包"
+    hints = ("报告", "清单", "汇总", "总结", "分析", "记录", "方案", "计划",
+             "体检", "复检", "迁移", "草稿", "建议", "备忘", "复盘")
+    if any(h in name for h in hints) and suf in (".md", ".pdf", ".docx", ".pptx", ".xlsx", ".txt"):
+        return "AI文档"
+    return _ext_group(suf)
+
+
+def _ext_group(suffix: str) -> str:
+    low = suffix.lower()
+    for name, exts in EXT_GROUPS:
+        if low in exts:
+            return name
+    return "其他"
+
+
+def _organize_target(base: Path, rule: str, name: str, mtime: float) -> str:
+    if rule == "date":
+        return time.strftime("%Y-%m", time.localtime(mtime))
+    if rule == "smart":
+        return _smart_category(name)
+    return _ext_group(Path(name).suffix)
+
+
+def _organize_guard(base: Path, ctx: Ctx):
+    if not base.exists() or not base.is_dir():
+        raise RuntimeError("文件夹不存在")
+    if base == ctx.home or str(base) == "/":
+        raise RuntimeError("请选择一个具体文件夹（不能是家目录或磁盘根目录）")
+    if is_under(base, [ctx.quarantine_dir]):
+        raise RuntimeError("不能在隔离区里整理")
+    if is_under(base, ctx.sensitive):
+        raise RuntimeError("这是敏感目录，只做提示、不自动整理")
+
+
+def organize_plan(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
+    """生成整理计划：只处理该文件夹顶层文件，不递归、不碰隐藏/符号链接。"""
+    base = Path(os.path.expanduser(str(dir_path))).resolve()
+    _organize_guard(base, ctx)
+    rule = rule if rule in ("ext", "date", "smart") else "ext"
+    moves, skipped = [], []
+    groups = {}
+    used = set()
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+    for p in entries:
+        try:
+            if p.is_symlink() or not p.is_file() or p.name.startswith("."):
+                continue
+            folder = _organize_target(base, rule, p.name, p.stat().st_mtime)
+            target_dir = base / folder
+            if p.parent != base:
+                continue
+            dst = target_dir / p.name
+            key = str(dst)
+            if key in used:
+                continue
+            dst_parent = target_dir
+            if not dst_parent.exists():
+                dst_parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                stem, suf = p.stem, p.suffix
+                i = 1
+                while True:
+                    cand = dst_parent / f"{stem}-{i}{suf}"
+                    if not cand.exists() and str(cand) not in used:
+                        dst = cand
+                        break
+                    i += 1
+                conflicts = True
+            else:
+                conflicts = False
+            used.add(str(dst))
+            moves.append({"src": str(p), "dst": str(dst),
+                          "size": p.stat().st_size, "folder": folder})
+            g = groups.setdefault(folder, {"folder": folder, "count": 0, "bytes": 0,
+                                           "files": []})
+            g["count"] += 1
+            g["bytes"] += p.stat().st_size
+            g["files"].append(p.name)
+        except OSError:
+            skipped.append(p.name)
+    return {"ok": True, "dir": str(base), "rule": rule,
+            "moves": moves,
+            "groups": sorted(groups.values(), key=lambda g: -g["count"]),
+            "skipped": skipped,
+            "count": len(moves),
+            "bytes": sum(m["size"] for m in moves)}
+
+
+def organize_apply(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
+    plan = organize_plan(ctx, dir_path, rule)
+    if not plan.get("ok"):
+        return {"ok": False, "error": plan.get("error")}
+    moves = plan["moves"]
+    if not moves:
+        return {"ok": False, "error": "没有需要整理的文件"}
+    done = []
+    try:
+        for m in moves:
+            src, dst = Path(m["src"]), Path(m["dst"])
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                dst = dst.with_name(dst.stem + "-%d" % (int(time.time() * 1000) % 100000) + dst.suffix)
+            shutil.move(str(src), str(dst))
+            done.append({"src": str(src), "dst": str(dst), "size": m["size"]})
+    except Exception as exc:  # noqa: BLE001
+        for e in done:
+            try:
+                if Path(e["dst"]).exists():
+                    Path(e["src"]).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(e["dst"], e["src"])
+            except OSError:
+                pass
+        return {"ok": False, "error": str(exc)}
+    bid = _batch_id("organize")
+    manifest = {"batch": bid, "when": now_str(), "kind": "organize", "rule": plan["rule"],
+                "dir": plan["dir"], "entries": done,
+                "bytes": sum(e["size"] for e in done)}
+    out_dir = ctx.state_dir / "organize"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{bid}.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1),
+                                         encoding="utf-8")
+    batches = _load_json(ctx.state_dir / "organize_batches.json", [])
+    batches.append({"batch": bid, "when": manifest["when"], "dir": plan["dir"],
+                    "rule": plan["rule"], "count": len(done), "bytes": manifest["bytes"]})
+    _save_json(ctx.state_dir / "organize_batches.json", batches)
+    ctx.log(f"organize {bid}: {len(done)} files -> {plan['dir']}")
+    return {"ok": True, "batch": bid, "count": len(done), "bytes": manifest["bytes"],
+            "dir": plan["dir"], "groups": len(plan["groups"])}
+
+
+def organize_undo(ctx: Ctx, batch_id: str) -> dict:
+    mf = ctx.state_dir / "organize" / f"{batch_id}.json"
+    if not mf.is_file():
+        return {"ok": False, "error": "找不到这个整理批次"}
+    manifest = json.loads(mf.read_text(encoding="utf-8"))
+    restored = failed = 0
+    parents = set()
+    for e in manifest.get("entries", []):
+        src, dst = Path(e["src"]), Path(e["dst"])
+        if not dst.exists():
+            continue
+        parents.add(dst.parent)
+        try:
+            if src.exists():
+                src = src.with_name(src.name + f".restored-{int(time.time())}")
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+            restored += 1
+        except OSError:
+            failed += 1
+    # 清掉整理时新建、现在已空的子文件夹
+    for d in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+        try:
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+        except OSError:
+            pass
+    mf.unlink(missing_ok=True)
+    batches = [b for b in _load_json(ctx.state_dir / "organize_batches.json", [])
+               if b.get("batch") != batch_id]
+    _save_json(ctx.state_dir / "organize_batches.json", batches)
+    ctx.log(f"organize undo {batch_id}: restored={restored} failed={failed}")
+    return {"ok": True, "restored": restored, "failed": failed}
+
+
+def organize_batches(ctx: Ctx) -> list:
+    return list(reversed(_load_json(ctx.state_dir / "organize_batches.json", [])))[:20]
+
+
+def pick_folder_dialog() -> str:
+    """弹出 macOS 原生选择文件夹对话框，返回路径（取消返回空）。"""
+    script = 'POSIX path of (choose folder with prompt "选择要整理的文件夹")'
+    try:
+        r = subprocess.run(["/usr/bin/osascript", "-e", script],
+                           capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            return ""
+        return (r.stdout or "").strip().rstrip("/")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# --------------------------------------------------------------------------
+# AI 工作台：已知 AI 工具的数据目录体检（只读）
+# --------------------------------------------------------------------------
+# safety: safe=可清（缓存/日志），review=想清楚（附件/输出），
+#         rebuild=可删但会重新下载，keep=只展示（会话/凭据/配置）
+HARNESSES = [
+    {
+        "id": "dsh", "name": "DSH", "root": "~/.dsh",
+        "bundle_ids": ["ai.deepseek.desktop.next", "ai.deepseek.dsh"],
+        "sessions_subdir": "sessions",
+        "items": [
+            ("runtimes", "运行环境", "dsh-runtimes", "rebuild",
+             "Python/Node 运行时，删了下次启动会重新下载"),
+            ("attachments", "会话附件", "attachments", "review",
+             "聊天里贴过的图片/文件"),
+            ("cache", "缓存", "cache", "safe", "临时缓存，删了会自动重建"),
+            ("sessions", "会话历史", "sessions", "keep", "按工作区保存的对话记录"),
+            ("electron", "Electron 缓存", "electron-user-data", "safe", "Code Cache / GPUCache 等"),
+            ("logs", "日志", "logs", "safe", "运行日志"),
+            ("office", "Office 输出", "office-kit", "review", "Office 工具生成的输出文件"),
+            ("storages", "内部存储", "storages", "keep", "应用内部存储"),
+            ("credentials", "凭据/配置", ".credentials.yaml", "keep", "登录凭据，绝对别删"),
+        ],
+    },
+    {
+        "id": "codex", "name": "Codex CLI", "root": "~/.codex",
+        "bundle_ids": [],
+        "sessions_subdir": "sessions",
+        "items": [
+            ("sessions", "会话历史", "sessions", "keep", "对话记录（jsonl）"),
+            ("log", "日志", "log", "safe", "运行日志"),
+            ("history", "命令历史", "history.jsonl", "keep", "命令历史"),
+            ("config", "配置/凭据", "config.toml", "keep", "配置与凭据"),
+        ],
+    },
+    {
+        "id": "claude", "name": "Claude Code", "root": "~/.claude",
+        "bundle_ids": [],
+        "sessions_subdir": "projects",
+        "items": [
+            ("projects", "会话记录", "projects", "keep", "按项目保存的对话记录"),
+            ("shell", "Shell 快照", "shell-snapshots", "safe", "临时 shell 快照"),
+            ("statsig", "功能缓存", "statsig", "safe", "功能开关缓存"),
+            ("todos", "待办记录", "todos", "review", "任务记录"),
+        ],
+    },
+    {
+        "id": "cursor", "name": "Cursor", "root": "~/Library/Application Support/Cursor",
+        "bundle_ids": [],
+        "sessions_subdir": "User/workspaceStorage",
+        "items": [
+            ("cache", "缓存", "Cache", "safe", "Electron 缓存"),
+            ("cacheddata", "代码缓存", "CachedData", "safe", "代码索引缓存"),
+            ("logs", "日志", "logs", "safe", "运行日志"),
+            ("workspace", "工作区数据", "User/workspaceStorage", "review", "每个工作区的索引/状态"),
+            ("extensions", "扩展", "~/.cursor/extensions", "keep", "已安装的扩展"),
+        ],
+    },
+    {
+        "id": "gemini", "name": "Gemini CLI", "root": "~/.gemini",
+        "bundle_ids": [],
+        "sessions_subdir": "tmp",
+        "items": [
+            ("tmp", "临时文件", "tmp", "safe", "临时文件"),
+            ("history", "历史", "history", "keep", "命令历史"),
+            ("settings", "配置", "settings.json", "keep", "配置与凭据"),
+        ],
+    },
+]
+
+_HARNESS_CACHE = {"at": 0.0, "data": None}
+_HARNESS_LOCK = threading.Lock()
+
+
+def _harness_path(base: Path, rel: str, home: Path) -> Path:
+    if rel.startswith("~/"):
+        return Path(home) / rel[2:]
+    return base / rel
+
+
+def _decode_session_name(name: str) -> str:
+    """DSH 的会话目录名是编码过的路径：--Users-foo-Desktop-~5C0F~6EE1--"""
+    raw = name.strip("-")
+    raw = re.sub(r"~([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), raw)
+    return raw.replace("-", "/")
+
+
+def _session_list(dir_path: Path, limit: int = 10) -> list:
+    rows = []
+    try:
+        if not dir_path.is_dir():
+            return rows
+        for d in dir_path.iterdir():
+            if not d.is_dir():
+                continue
+            rows.append({"name": _decode_session_name(d.name), "dir": str(d),
+                         "size": _du_size(d), "mtime": d.stat().st_mtime})
+    except OSError:
+        return rows
+    rows.sort(key=lambda x: -x["size"])
+    return rows[:limit]
+
+
+def harness_report(ctx: Ctx, force: bool = False) -> dict:
+    with _HARNESS_LOCK:
+        if not force and _HARNESS_CACHE["data"] and time.time() - _HARNESS_CACHE["at"] < 120:
+            return _HARNESS_CACHE["data"]
+
+    tools = []
+    totals = {"safe": 0, "review": 0, "rebuild": 0, "keep": 0}
+    for h in HARNESSES:
+        root = Path(os.path.expanduser(h["root"].replace("~", str(ctx.home))))
+        installed = root.exists()
+        items = []
+        if installed:
+            for key, label, rel, safety, why in h["items"]:
+                p = _harness_path(root, rel, ctx.home)
+                size = _du_size(p) if p.exists() else 0
+                mtime = p.stat().st_mtime if p.exists() else 0
+                items.append({"key": key, "label": label, "size": size,
+                              "mtime": mtime, "safety": safety, "why": why,
+                              "display": str(p).replace(str(ctx.home), "~")})
+                totals[safety] += size
+        sessions = []
+        sub = h.get("sessions_subdir")
+        if installed and sub:
+            sessions = _session_list(root / sub, 10)
+        tools.append({"id": h["id"], "name": h["name"],
+                      "installed": installed,
+                      "root": str(root).replace(str(ctx.home), "~"),
+                      "total": sum(i["size"] for i in items),
+                      "items": items, "sessions": sessions,
+                      "session_dir": sub or ""})
+    tools.sort(key=lambda t: (not t["installed"], -t["total"]))
+    data = {"ok": True, "tools": tools, "totals": totals, "generated": now_str()}
+    with _HARNESS_LOCK:
+        _HARNESS_CACHE["at"] = time.time()
+        _HARNESS_CACHE["data"] = data
+    return data
+
+
+
+# --------------------------------------------------------------------------
+# AI 副产物：对话生成的文档（md/pdf/docx...）识别、归档、清理
+# --------------------------------------------------------------------------
+AI_DOC_EXTS = {".md", ".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".rtf",
+               ".html", ".csv", ".pages", ".numbers", ".key", ".png", ".jpg", ".jpeg"}
+_AI_BATCHES = "ai_batches.json"
+
+
+def _ai_candidate(p: Path, ctx: Ctx, ai_dir: Path) -> bool:
+    try:
+        if p.is_symlink() or not p.is_file():
+            return False
+        if p.suffix.lower() not in AI_DOC_EXTS:
+            return False
+        if p.name.startswith(".") or p.name.lower().startswith("readme"):
+            return False
+        if ".photoslibrary" in str(p):
+            return False
+        if "归档" in str(p):
+            return False
+        if is_under(p, ctx.sensitive):
+            return False
+        if is_under(p, [ctx.quarantine_dir]):
+            return False
+        if is_under(p, [ai_dir]):
+            return True
+        hints = tuple(ctx.config.get("ai_md_name_hints") or [])
+        return bool(hints) and any(h in p.name for h in hints)
+    except OSError:
+        return False
+
+
+_AI_CACHE = {"key": None, "at": 0.0, "data": None}
+_AI_LOCK = threading.Lock()
+
+
+def ai_artifacts(ctx: Ctx, force: bool = False) -> dict:
+    """列出 AI 对话产生的文档副产物，并标记是否已读（Finder 上次使用时间）。"""
+    key = str(ctx.home)
+    with _AI_LOCK:
+        if (not force and _AI_CACHE["data"] and _AI_CACHE["key"] == key
+                and time.time() - _AI_CACHE["at"] < 120):
+            return _AI_CACHE["data"]
+        data = _scan_ai_artifacts(ctx)
+        _AI_CACHE["key"] = key
+        _AI_CACHE["at"] = time.time()
+        _AI_CACHE["data"] = data
+        return data
+
+
+def _scan_ai_artifacts(ctx: Ctx) -> dict:
+    home = ctx.home
+    ai_dir = Path(os.path.expanduser(str(ctx.config.get("ai_artifact_dir") or "~/Documents/AI产物")))
+    if not ai_dir.is_absolute():
+        ai_dir = home / ai_dir
+    ai_dir = ai_dir.resolve()
+
+    # 扫描根：AI 产物目录深扫；其余目录只扫两层，且去掉被包含的根
+    scan_roots = [(ai_dir, 6)]
+    loose = []
+    for r in ctx.config.get("ai_loose_dirs") or []:
+        rp = Path(os.path.expanduser(str(r).replace("~", str(home))))
+        try:
+            rp = rp.resolve()
+        except OSError:
+            continue
+        if not rp.is_dir():
+            continue
+        if rp == ai_dir or (ai_dir in rp.parents):
+            continue            # 已包含 AI 目录
+        loose.append(rp)
+    for rp in loose:
+        if any(other == rp or other in rp.parents for other, _ in scan_roots):
+            continue            # 被更深的根包含
+        if any(rp in other.parents or rp == other for other in loose if other != rp):
+            continue            # 重复/被包含
+        scan_roots.append((rp, 2))
+
+    candidates = []
+    seen = set()
+    for base, max_depth in scan_roots:
+        try:
+            for dirpath, dirnames, filenames in os.walk(base):
+                depth = str(dirpath).count(os.sep) - str(base).count(os.sep)
+                if depth >= max_depth:
+                    dirnames[:] = []
+                dirnames[:] = [d for d in dirnames
+                               if d not in ctx.prune_names and not d.startswith(".")]
+                for fn in filenames:
+                    fp = Path(dirpath) / fn
+                    if str(fp) in seen:
+                        continue
+                    if not _ai_candidate(fp, ctx, ai_dir):
+                        continue
+                    seen.add(str(fp))
+                    candidates.append(fp)
+                    if len(candidates) >= 500:
+                        break
+                if len(candidates) >= 500:
+                    break
+        except OSError:
+            continue
+        if len(candidates) >= 500:
+            break
+
+    def stamp(fp: Path):
+        try:
+            st = fp.stat()
+        except OSError:
+            return None
+        return {"path": str(fp), "display": str(fp).replace(str(home), "~"),
+                "name": fp.name, "size": st.st_size, "mtime": st.st_mtime,
+                "last_used": _last_used_ts(fp)}
+
+    files = []
+    if candidates:
+        workers = min(8, max(2, len(candidates)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            for item in ex.map(stamp, candidates):
+                if item:
+                    lu = item.get("last_used")
+                    item["read"] = bool(lu and lu > item["mtime"] + 60)
+                    files.append(item)
+    files.sort(key=lambda f: (not f["read"], -f["mtime"]))
+    return {"ok": True, "files": files,
+            "total": len(files),
+            "read_count": sum(1 for f in files if f["read"]),
+            "bytes": sum(f["size"] for f in files),
+            "generated": now_str()}
+
+
+def harness_clean(ctx: Ctx, tool_id: str, keys) -> dict:
+    """只允许清理 safety == 'safe' 的项（缓存/日志/Electron 缓存），其他一律拒绝。"""
+    h = next((x for x in HARNESSES if x["id"] == tool_id), None)
+    if not h:
+        return {"ok": False, "error": "未知工具"}
+    root = Path(os.path.expanduser(h["root"].replace("~", str(ctx.home))))
+    items = {key: (label, rel, safety) for key, label, rel, safety, _why in h["items"]}
+    paths = []
+    for key in keys or []:
+        label, rel, safety = items.get(key, (None, None, None))
+        if safety != "safe":
+            continue                       # 只清 safe，review/rebuild/keep 一律拒绝
+        p = _harness_path(root, rel, ctx.home)
+        if p.exists():
+            paths.append({"path": str(p)})
+    if not paths:
+        return {"ok": False, "error": "没有可安全清理的项"}
+    batch = quarantine_batch(ctx, paths, kind="ai-tool", label="AI 工具缓存清理")
+    if batch.get("error"):
+        return {"ok": False, "error": batch["error"]}
+    return {"ok": True, "batch": batch["batch"], "count": batch.get("count", 0),
+            "bytes": batch.get("bytes", 0)}
+
+
+def _ai_batches_path(ctx: Ctx) -> Path:
+    return ctx.state_dir / _AI_BATCHES
+
+
+def _ai_archive_dir(ctx: Ctx) -> Path:
+    base = Path(os.path.expanduser(str(ctx.config.get("ai_artifact_dir") or "~/Documents/AI产物")))
+    if not base.is_absolute():
+        base = ctx.home / base
+    return base / "归档" / time.strftime("%Y-%m")
+
+
+def ai_archive(ctx: Ctx, paths) -> dict:
+    """把选中的 AI 文档归档到 ~/Documents/AI产物/归档/年-月/（可撤销）。"""
+    dest_root = _ai_archive_dir(ctx)
+    dest_root.mkdir(parents=True, exist_ok=True)
+    bid = _batch_id("ai-archive")
+    entries = []
+    moved = []
+    try:
+        for raw in paths or []:
+            src = Path(raw).expanduser()
+            if src.is_symlink() or not src.is_file():
+                continue
+            if not is_under(src, [ctx.home]):
+                continue
+            dst = dest_root / src.name
+            if dst.exists():
+                dst = dst.with_name(f"{src.stem}-{int(time.time()*1000)%100000}{src.suffix}")
+            shutil.move(str(src), str(dst))
+            entries.append({"src": str(src), "dst": str(dst),
+                            "size": dst.stat().st_size})
+            moved.append((src, dst))
+    except Exception as exc:  # noqa: BLE001
+        for src, dst in moved:
+            try:
+                if dst.exists():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(src))
+            except OSError:
+                pass
+        return {"ok": False, "error": str(exc)}
+
+    manifest = {"batch": bid, "when": now_str(), "kind": "ai-archive",
+                "label": "AI 副产物归档", "entries": entries,
+                "bytes": sum(e["size"] for e in entries)}
+    (ctx.state_dir / "ai_archive").mkdir(parents=True, exist_ok=True)
+    (ctx.state_dir / "ai_archive" / f"{bid}.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    batches = _load_json(_ai_batches_path(ctx), [])
+    batches.append({"batch": bid, "when": manifest["when"], "kind": "ai-archive",
+                    "dir": str(dest_root), "count": len(entries),
+                    "bytes": manifest["bytes"]})
+    _save_json(_ai_batches_path(ctx), batches)
+    ctx.log(f"ai archive {bid}: {len(entries)} files -> {dest_root}")
+    return {"ok": True, "batch": bid, "count": len(entries),
+            "bytes": manifest["bytes"], "dir": str(dest_root).replace(str(ctx.home), "~")}
+
+
+def ai_undo(ctx: Ctx, batch_id: str) -> dict:
+    """撤销一次 AI 副产物归档。"""
+    mf = ctx.state_dir / "ai_archive" / f"{batch_id}.json"
+    if not mf.is_file():
+        return {"ok": False, "error": "找不到这个归档批次"}
+    manifest = json.loads(mf.read_text(encoding="utf-8"))
+    restored = failed = 0
+    parents = set()
+    for e in manifest.get("entries", []):
+        src, dst = Path(e["src"]), Path(e["dst"])
+        if not dst.exists():
+            continue
+        parents.add(dst.parent)
+        try:
+            if src.exists():
+                src = src.with_name(src.name + f".restored-{int(time.time())}")
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+            restored += 1
+        except OSError:
+            failed += 1
+    # 清掉整理时新建、现在已空的子文件夹
+    for d in sorted(parents, key=lambda p: len(p.parts), reverse=True):
+        try:
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+        except OSError:
+            pass
+    mf.unlink(missing_ok=True)
+    batches = [b for b in _load_json(_ai_batches_path(ctx), []) if b.get("batch") != batch_id]
+    _save_json(_ai_batches_path(ctx), batches)
+    ctx.log(f"ai undo {batch_id}: restored={restored} failed={failed}")
+    return {"ok": True, "restored": restored, "failed": failed}
+
+
 # --------------------------------------------------------------------------
 # 存储状况
 # --------------------------------------------------------------------------
@@ -2680,7 +3973,16 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
     ]
 
     def size_of(paths):
-        return sum(_du_size(p) for p in paths if os.path.exists(p))
+        total = 0
+        for p in paths:
+            if not os.path.exists(p):
+                continue
+            # 照片图库受 TCC 保护：只统计目录本身，不进去读，避免弹相册权限
+            if p.endswith("Pictures"):
+                total += _dir_size_no_protected(p)
+            else:
+                total += _du_size(p)
+        return total
 
     cats = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -2695,6 +3997,7 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
     cats.sort(key=lambda c: -c["bytes"])
     data = {"ok": True, "total": total, "used": used, "free": free,
             "percent": round(used / total * 100, 1) if total else 0,
+            "photos_skipped": _has_photos_library(home),
             "categories": cats, "generated": now_str()}
     with _STORAGE_LOCK:
         _STORAGE_CACHE["at"] = time.time()
@@ -2764,7 +4067,7 @@ def export_storage_image(ctx: Ctx) -> str:
 # --------------------------------------------------------------------------
 APP_DIRS = ["/Applications", str(Path.home() / "Applications")]
 SYSTEM_PREFIXES = ("com.apple.",)
-SKIP_APP_NAMES = {"Safari.app", "Utilities"}
+SKIP_APP_NAMES = {"Safari.app", "Utilities", "DSH NEXT.app"}
 
 
 def _dir_size(p: Path, cap_files: int = 200000) -> int:
@@ -2799,6 +4102,31 @@ def _last_used_ts(path: Path):
         return datetime.strptime(txt, "%Y-%m-%d %H:%M:%S %z").timestamp()
     except Exception:  # noqa: BLE001
         return None
+
+
+def _dir_size_no_protected(p) -> int:
+    """算目录体积，但跳过 .photoslibrary 等受系统隐私保护的子目录。"""
+    total = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(p):
+            dirnames[:] = [d for d in dirnames
+                           if not d.endswith((".photoslibrary", ".photolibrary"))]
+            for fn in filenames:
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, fn))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _has_photos_library(home: Path) -> bool:
+    try:
+        return any(d.endswith(".photoslibrary")
+                   for d in os.listdir(home / "Pictures"))
+    except OSError:
+        return False
 
 
 def _du_size(p) -> int:
@@ -3025,9 +4353,8 @@ def uninstall_app(ctx, app_path: str, selected_paths: list, include_app: bool = 
                                     (ctx.home / "Applications").resolve()]:
         raise RuntimeError("只支持卸载 /Applications 或 ~/Applications 里的 App")
     info = _app_bundle_info(app)
-    for pat in ctx.config.get("protected_apps") or []:
-        if pat and (pat.lower() in info["bundle_id"].lower() or pat in app.name):
-            raise RuntimeError("这个 App 受保护，不能在这里卸载")
+    if info["bundle_id"].startswith("ai.deepseek") or app.name in ("DSH NEXT.app",):
+        raise RuntimeError("这个 App 是当前助手正在用的，不能在这里卸载")
     if app.resolve() == (ctx.home / "Applications/清理助手.app").resolve():
         raise RuntimeError("卸载清理助手请用「关于」页的「卸载清理助手」")
     if info["system"] and not force:

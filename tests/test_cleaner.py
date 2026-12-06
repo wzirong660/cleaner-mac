@@ -268,6 +268,108 @@ class AppDescTests(Base):
         self.assertIsNone(m.app_icon_png(self.ctx, "/tmp"))
 
 
+class AiArtifactTests(Base):
+    def _doc(self, name="报告-测试.md", content=b"# r\n"):
+        d = self.home / "Documents" / "AI产物"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / name
+        f.write_bytes(content)
+        return f
+
+    def test_扫描副产物(self):
+        f = self._doc()
+        (self.home / "Documents" / "AI产物" / "README.md").write_text("x")
+        (self.home / "Desktop").mkdir(parents=True, exist_ok=True)
+        (self.home / "Desktop" / "随手笔记.txt").write_text("x")   # 无关键词、不在 AI 目录 → 不列
+        d = m.ai_artifacts(self.ctx)
+        paths = [x["path"] for x in d["files"]]
+        self.assertIn(str(f), paths)
+        self.assertNotIn(str(self.home / "Documents" / "AI产物" / "README.md"), paths)
+        self.assertNotIn(str(self.home / "Desktop" / "随手笔记.txt"), paths)
+
+    def test_归档与撤销(self):
+        f = self._doc("归档测试.md")
+        r = m.ai_archive(self.ctx, [str(f)])
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(f.exists())
+        self.assertTrue(any(Path(p).name == "归档测试.md" for p in
+                            (self.home / "Documents" / "AI产物").rglob("归档测试.md")))
+        u = m.ai_undo(self.ctx, r["batch"])
+        self.assertTrue(u["ok"])
+        self.assertTrue(f.exists(), "撤销后应回到原位")
+
+    def test_强制刷新能发现新文件(self):
+        d = self.home / "Documents" / "AI产物"
+        d.mkdir(parents=True, exist_ok=True)
+        m.ai_artifacts(self.ctx)              # 先建立缓存
+        (d / "新报告.md").write_text("x")      # 缓存期内新增
+        self.assertEqual(m.ai_artifacts(self.ctx)["total"], 0, "缓存期内应看不到")
+        self.assertEqual(m.ai_artifacts(self.ctx, force=True)["total"], 1, "force 应能看到")
+
+    def test_跳过照片图库(self):
+        lib = self.home / "Pictures" / "Photos Library.photoslibrary"
+        lib.mkdir(parents=True)
+        f = lib / "报告.md"
+        f.write_text("x")
+        ai_dir = self.home / "Documents" / "AI产物"
+        ai_dir.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(m._ai_candidate(f, self.ctx, ai_dir))
+
+    def test_不碰代码与依赖(self):
+        d = self.home / "Documents" / "AI产物" / "node_modules"
+        d.mkdir(parents=True)
+        (d / "x.js").write_text("x")
+        (self.home / "Documents" / "AI产物" / "a.py").write_text("x")
+        res = m.ai_artifacts(self.ctx)
+        names = [x["name"] for x in res["files"]]
+        self.assertNotIn("x.js", names)
+        self.assertNotIn("a.py", names)
+
+
+class HarnessTests(Base):
+    def _make_dsh(self):
+        h = self.home / ".dsh"
+        for sub in ("cache", "logs", "attachments", "dsh-runtimes", "storages"):
+            (h / sub).mkdir(parents=True)
+            (h / sub / "x.bin").write_bytes(b"x" * 2048)
+        (h / ".credentials.yaml").write_text("key: x", encoding="utf-8")
+        sess = h / "sessions" / "--Users-demo-Desktop-~9879~76EE--"
+        sess.mkdir(parents=True)
+        (sess / "s1.jsonl").write_bytes(b"x" * 4096)
+        return h
+
+    def test_检测到DSH并分类(self):
+        self._make_dsh()
+        d = m.harness_report(self.ctx, force=True)
+        self.assertTrue(d["ok"])
+        tools = {t["id"]: t for t in d["tools"]}
+        self.assertTrue(tools["dsh"]["installed"], "应检测到 DSH")
+        items = {i["key"]: i for i in tools["dsh"]["items"]}
+        self.assertEqual(items["cache"]["safety"], "safe")
+        self.assertEqual(items["runtimes"]["safety"], "rebuild")
+        self.assertEqual(items["sessions"]["safety"], "keep")
+        self.assertEqual(items["credentials"]["safety"], "keep")
+        self.assertGreater(d["totals"]["safe"], 0)
+        self.assertGreater(d["totals"]["rebuild"], 0)
+
+    def test_会话按工作区解码(self):
+        self._make_dsh()
+        d = m.harness_report(self.ctx, force=True)
+        dsh = next(t for t in d["tools"] if t["id"] == "dsh")
+        self.assertTrue(dsh["sessions"], "应有会话列表")
+        self.assertIn("项目", dsh["sessions"][0]["name"], dsh["sessions"][0]["name"])
+
+    def test_没装工具时为空(self):
+        d = m.harness_report(self.ctx, force=True)
+        self.assertFalse(any(t["installed"] for t in d["tools"]))
+
+    def test_凭据永不作为可清项(self):
+        self._make_dsh()
+        d = m.harness_report(self.ctx, force=True)
+        dsh = next(t for t in d["tools"] if t["id"] == "dsh")
+        self.assertNotIn("credentials", [i["key"] for i in dsh["items"] if i["safety"] != "keep"])
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"
@@ -299,7 +401,176 @@ class PurgeTests(Base):
         self.assertFalse(r["ok"])
 
 
+class PermissionTests(Base):
+    def test_权限检测_可读(self):
+        p = self.home / "Library" / "Application Support" / "com.apple.TCC"
+        p.mkdir(parents=True)
+        (p / "TCC.db").write_bytes(b"x")
+        r = m.permission_status(self.ctx)
+        self.assertTrue(r["fda"], r)
+
+    def test_权限检测_不可读(self):
+        p = self.home / "Library" / "Application Support" / "com.apple.TCC"
+        p.mkdir(parents=True)
+        f = p / "TCC.db"
+        f.write_bytes(b"x")
+        os.chmod(f, 0)
+        try:
+            r = m.permission_status(self.ctx)
+            self.assertFalse(r["fda"], r)
+        finally:
+            os.chmod(f, 0o644)
+
+    def test_不需要相册权限(self):
+        self.assertFalse(m.permission_status(self.ctx)["photos_needed"])
+
+
+class OrganizeTests(Base):
+    def _folder(self):
+        d = self.tmp / "下载"
+        d.mkdir()
+        for name in ("a.png", "b.jpg", "c.md", "d.zip", "e.unknownext"):
+            (d / name).write_bytes(b"x")
+        (d / ".DS_Store").write_text("x")
+        (d / "sub").mkdir()
+        return d
+
+    def test_预览按类型(self):
+        d = self._folder()
+        plan = m.organize_plan(self.ctx, str(d), "ext")
+        self.assertTrue(plan["ok"], plan)
+        self.assertEqual(plan["count"], 5)
+        folders = {g["folder"] for g in plan["groups"]}
+        self.assertIn("图片", folders)
+        self.assertIn("文档", folders)
+        self.assertIn("其他", folders)      # e.unknownext
+        self.assertNotIn(".DS_Store", [x for mv in plan["moves"] for x in [Path(mv["src"]).name]])
+
+    def test_执行与撤销(self):
+        d = self._folder()
+        r = m.organize_apply(self.ctx, str(d), "ext")
+        self.assertTrue(r["ok"], r)
+        self.assertTrue((d / "图片" / "a.png").exists())
+        self.assertTrue((d / "文档" / "c.md").exists())
+        self.assertFalse((d / "a.png").exists())
+        u = m.organize_undo(self.ctx, r["batch"])
+        self.assertTrue(u["ok"])
+        self.assertTrue((d / "a.png").exists(), "撤销后应回到原位")
+        self.assertFalse((d / "图片").exists(), "撤销后应清掉空文件夹")
+
+    def test_按日期(self):
+        d = self.tmp / "日期测试"; d.mkdir()
+        f = d / "old.pdf"; f.write_text("x")
+        os.utime(f, (time.time() - 90 * 86400,) * 2)
+        plan = m.organize_plan(self.ctx, str(d), "date")
+        self.assertTrue(plan["count"] == 1)
+        self.assertRegex(plan["moves"][0]["folder"], r"^\d{4}-\d{2}$")
+
+    def test_不允许整理家目录(self):
+        with self.assertRaises(RuntimeError):
+            m.organize_plan(self.ctx, str(self.home), "ext")
+
+
+class SmartOrganizeTests(Base):
+    def test_智能分类(self):
+        cases = {
+            "Screen Shot 2026-01-01.png": "截图",
+            "迁移清单.pdf": "AI文档",
+            "普通文档.pdf": "文档",
+            "安装包.dmg": "安装包",
+            "资料.zip": "压缩包",
+            "代码.py": "代码",
+            "怪文件.xyz": "其他",
+        }
+        for name, want in cases.items():
+            self.assertEqual(m._smart_category(name), want, name)
+
+    def test_一键整理smart(self):
+        d = self.tmp / "一键整理"; d.mkdir()
+        (d / "Screen Shot 1.png").write_text("x")
+        (d / "迁移清单.pdf").write_text("x")
+        (d / "安装包.dmg").write_text("x")
+        r = m.organize_apply(self.ctx, str(d), "smart")
+        self.assertTrue(r["ok"], r)
+        self.assertTrue((d / "截图" / "Screen Shot 1.png").exists())
+        self.assertTrue((d / "AI文档" / "迁移清单.pdf").exists())
+        self.assertTrue((d / "安装包" / "安装包.dmg").exists())
+
+
+class MemoryTests(Base):
+    def test_内存信息与活动监视器口径(self):
+        d = m.memory_info(self.ctx)
+        self.assertTrue(d["ok"])
+        self.assertGreater(d["total"], 0)
+        self.assertGreaterEqual(d["used"], 0)
+        self.assertIn(d["pressure"], ("normal", "warn", "critical", "unknown"))
+        self.assertIsInstance(d["top"], list)
+        # 已用 = App + 联动 + 压缩（不含缓存文件）
+        self.assertEqual(d["used"], d["app"] + d["wired"] + d["compressed"])
+        self.assertLessEqual(d["used"], d["total"])
+        self.assertGreaterEqual(d["cached"], 0)
+        self.assertGreaterEqual(d["free"], 0)
+
+
+class SafetyInvariantTests(Base):
+    def test_项目文件不会被标记为可删(self):
+        proj = self.home / "Documents" / "myproject"
+        (proj / "src").mkdir(parents=True)
+        (proj / "node_modules" / "x").mkdir(parents=True)
+        (proj / ".venv").mkdir()
+        (proj / "src" / "main.py").write_text("print('hi')\n")
+        (proj / "package.json").write_text("{}")
+        (proj / "src" / "__pycache__").mkdir()
+        (proj / "src/__pycache__/main.cpython-39.pyc").write_bytes(b"x")
+        (proj / ".DS_Store").write_text("x")
+
+        pending = m.scan(self.ctx, dry_run=False)
+        safe = [i for i in pending["items"] if i["kind"] == "safe"]
+        safe_paths = {i["path"] for i in safe}
+        self.assertIn(str(proj / ".DS_Store"), safe_paths)
+        self.assertIn(str(proj / "src/__pycache__"), safe_paths)
+        for bad in ("src/main.py", "package.json", "node_modules", ".venv"):
+            self.assertFalse(any(str(proj / bad) in p for p in safe_paths),
+                             f"项目文件不应出现在可删列表：{bad}")
+
+    def test_清理可选安全项后项目完好(self):
+        proj = self.home / "Documents" / "demo"
+        proj.mkdir(parents=True)
+        code = proj / "app.py"
+        code.write_text("print('ok')\n")
+        junk = proj / ".DS_Store"
+        junk.write_text("x")
+        before = code.read_bytes()
+        pending = m.scan(self.ctx, dry_run=False)
+        items = [i for i in pending["items"] if i["kind"] == "safe"]
+        m.apply_items(self.ctx, [i["id"] for i in items], "quarantine")
+        self.assertTrue(code.exists())
+        self.assertEqual(code.read_bytes(), before, "项目代码必须原样")
+        self.assertFalse(junk.exists())
+
+    def test_工具安全清理只清safe项(self):
+        dsh = self.home / ".dsh"
+        for sub in ("cache", "logs", "sessions"):
+            (dsh / sub).mkdir(parents=True)
+            (dsh / sub / "x.bin").write_bytes(b"x")
+        r = m.harness_clean(self.ctx, "dsh", ["cache", "logs", "sessions", "dsh-runtimes"])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["count"], 2, "只应清 cache/logs，sessions/runtimes 被拒绝")
+        self.assertFalse((dsh / "cache").exists())
+        self.assertTrue((dsh / "sessions").exists(), "会话必须保留")
+
+
 class StorageTests(Base):
+    def test_存储跳过照片图库(self):
+        lib = self.home / "Pictures" / "Photos Library.photoslibrary"
+        lib.mkdir(parents=True)
+        (lib / "big.bin").write_bytes(b"x" * 4096)
+        (self.home / "Pictures" / "normal.png").write_bytes(b"x" * 1024)
+        d = m.storage_info(self.ctx, force=True)
+        self.assertTrue(d["photos_skipped"], d)
+        pic = next(c for c in d["categories"] if c["name"] == "图片")
+        self.assertEqual(pic["bytes"], 1024, "只应统计图库外的文件")
+
     def test_存储统计(self):
         touch(self.home / "Documents/a.bin", 4096)
         data = m.storage_info(self.ctx, force=True)
