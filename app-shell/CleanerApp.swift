@@ -189,25 +189,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         return Int(ns.substring(with: last.range(at: 1)))
     }
 
-    func ping() -> Bool {
-        guard let base = baseURL else { return false }
-        var ok = false
-        let sem = DispatchSemaphore(value: 0)
+    func ping(completion: @escaping (Bool) -> Void) {
+        guard let base = baseURL else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
         var req = URLRequest(url: base.appendingPathComponent("api/ping"))
-        req.timeoutInterval = 1
+        req.timeoutInterval = 1.5
         req.setValue(token, forHTTPHeaderField: "X-Cleaner-Token")
+        let expectToken = token
         URLSession.shared.dataTask(with: req) { data, _, _ in
+            var ok = false
             if let d = data,
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                (obj["ok"] as? Bool) == true,
                (obj["app"] as? String) == "cleaner",
-               (obj["token"] as? String) == self.token {
+               (obj["token"] as? String) == expectToken {
                 ok = true
             }
-            sem.signal()
+            DispatchQueue.main.async { completion(ok) }   // F6：异步回调，不阻塞主线程
         }.resume()
-        _ = sem.wait(timeout: .now() + 2)
-        return ok
     }
 
     func pollBackend() {
@@ -218,14 +219,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return
         }
         if port == 0, let p = readBackendPort() { port = p }
-        if port > 0 && ping() {
-            ready = true
-            restarting = false
-            if let base = baseURL { web.load(URLRequest(url: base)) }
+        guard port > 0 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.pollBackend()
+            }
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.pollBackend()
+        ping { [weak self] ok in
+            guard let self = self else { return }
+            if ok {
+                self.ready = true
+                self.restarting = false
+                if let base = self.baseURL { self.web.load(URLRequest(url: base)) }
+                return
+            }
+            self.pollBackend()
         }
     }
 
@@ -236,20 +244,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return
         }
         guard ready, !quitting, !restarting else { return }
-        if ping() { return }
-        restarting = true
-        showLoading("后端意外退出，正在重启…")
-        backendPipe = nil
-        if let p = backend, p.isRunning {
-            p.terminate()
-            let deadline = Date().addingTimeInterval(2)
-            while p.isRunning && Date() < deadline { usleep(100_000) }
-            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        ping { [weak self] ok in
+            guard let self = self, !ok, !self.quitting, !self.restarting else { return }
+            self.restarting = true
+            self.showLoading("后端意外退出，正在重启…")
+            self.backendPipe = nil
+            if let p = self.backend, p.isRunning {
+                p.terminate()
+                let deadline = Date().addingTimeInterval(2)
+                while p.isRunning && Date() < deadline { usleep(100_000) }
+                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            }
+            self.backend = nil
+            self.started = Date()               // F2：重启必须重置启动计时
+            self.startBackend()
+            self.pollBackend()
         }
-        backend = nil
-        started = Date()               // F2：重启必须重置启动计时
-        startBackend()
-        pollBackend()
     }
 
     func shutDownBackend() {

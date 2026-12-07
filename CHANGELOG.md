@@ -1,5 +1,14 @@
 # Changelog
 
+## 未发布（低优先级）
+
+- F6：Swift `ping()` 改异步回调，健康检查/启动轮询不再阻塞主线程（待下次重编译生效）
+- M10：扫描保存 pending 时按最新 ignore 过滤，避免扫描期间点「保留」被新结果复活
+- M11：目录大小统计超过 20 万文件时返回 `truncated` 计数，存储页显示提示
+- vm_stat 解析抽成 `_parse_vm_stat()`，补多格式 fixture 测试
+- 补跨卷移动风格（copy+delete）下隔离/撤销的回归测试
+- 测试：89 个
+
 ## v2.8.4 — 2026-12-07
 
 - 修复完全磁盘访问检测：macOS 27 已移除用户级 `~/Library/Application Support/com.apple.TCC/TCC.db`，

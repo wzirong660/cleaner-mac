@@ -350,6 +350,22 @@ def start_scan_async(ctx) -> bool:
 # --------------------------------------------------------------------------
 # 扫描
 # --------------------------------------------------------------------------
+def _filter_pending_ignores(ctx: Ctx, items):
+    """扫描结束时按最新 ignore 列表过滤，避免用户在扫描期间点「保留」后被新结果复活。"""
+    try:
+        ign = {(i.get("path"), i.get("size"), round(i.get("mtime", 0), 0))
+               for i in ctx.ignores()}
+    except Exception:  # noqa: BLE001
+        return items
+    out = []
+    for it in items:
+        key = (it.get("path"), it.get("size"), round(it.get("mtime", 0), 0))
+        if key in ign:
+            continue
+        out.append(it)
+    return out
+
+
 def _walk(ctx: Ctx):
     """遍历 roots，返回 (files, dirs, empty_dirs)。跳过 prune 区域、软链。"""
     files, dirs, empty = [], [], []
@@ -709,6 +725,7 @@ def scan(ctx: Ctx, dry_run: bool = False):
                "items": items,
                "perm_denied": sorted(set(getattr(ctx, "perm_denied", []) or []))}
     with ctx._lock:
+        pending["items"] = _filter_pending_ignores(ctx, pending["items"])
         ctx.save_pending(pending)
     if not dry_run and ctx.config.get("purge_on_scan", True):
         try:
@@ -3128,7 +3145,10 @@ function renderStorage(){
   $("#stBar").innerHTML =
     `<i style="width:${Math.min(100, d.percent).toFixed(2)}%;background:var(--accent)" title="已用 ${human(d.used)}"></i>` +
     `<i style="width:${Math.max(0, 100-d.percent).toFixed(2)}%;background:var(--line2)" title="可用 ${human(d.free)}"></i>`;
-  $("#stRows").innerHTML = cats.map(c=>{
+  if(d.truncated){
+    $("#stRows").innerHTML = `<div class="note" style="margin-bottom:6px">部分目录文件过多（>20 万），体积为前 20 万个文件的合计，实际可能更大</div>`;
+  }
+  $("#stRows").innerHTML += cats.map(c=>{
     const pc = c.bytes / used * 100;
     return `<div class="strow"><span class="dot" style="background:${c.color}"></span>
       <span class="nm">${esc(c.name)}</span>
@@ -4073,6 +4093,25 @@ def memsweep_run(ctx: Ctx) -> dict:
 # --------------------------------------------------------------------------
 # 内存状态（只读）+ 高级操作
 # --------------------------------------------------------------------------
+def _parse_vm_stat(out: str):
+    """解析 vm_stat 输出，兼容 page size 行存在/缺失、值带引号/句点等格式。"""
+    page = 4096
+    st = {}
+    for line in (out or "").splitlines():
+        if "page size of" in line:
+            try:
+                page = int(line.split("page size of")[1].split("bytes")[0].strip())
+            except Exception:  # noqa: BLE001
+                pass
+        if ":" in line:
+            k, v = line.split(":", 1)
+            try:
+                st[k.strip().strip('"')] = int(v.strip().rstrip("."))
+            except ValueError:
+                pass
+    return page, st
+
+
 def memory_info(ctx: Ctx) -> dict:
     """内存状态：口径与「活动监视器」一致。
     已用 = App 内存(匿名页) + 联动内存(wired) + 压缩内存；
@@ -4087,18 +4126,7 @@ def memory_info(ctx: Ctx) -> dict:
     st = {}
     try:
         out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=5).stdout
-        for line in out.splitlines():
-            if "page size of" in line:
-                try:
-                    page = int(line.split("page size of")[1].split("bytes")[0].strip())
-                except Exception:
-                    pass
-            if ":" in line:
-                k, v = line.split(":", 1)
-                try:
-                    st[k.strip().strip('"')] = int(v.strip().rstrip("."))
-                except ValueError:
-                    pass
+        page, st = _parse_vm_stat(out)
     except Exception:  # noqa: BLE001
         pass
     app_mem = st.get("Anonymous pages", 0) * page
@@ -4769,6 +4797,7 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
             return _STORAGE_CACHE["data"]
     total, used, free = _df_root()
     home = ctx.home
+    _DIR_SIZE_TRUNCATED.clear()
     try:
         fda_ok = permission_status(ctx).get("fda")
     except Exception:  # noqa: BLE001
@@ -4820,6 +4849,7 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
             "percent": round(used / total * 100, 1) if total else 0,
             "photos_skipped": _has_photos_library(home) if not limited else False,
             "limited": limited,
+            "truncated": len(_DIR_SIZE_TRUNCATED),
             "categories": cats, "generated": now_str()}
     with _STORAGE_LOCK:
         _STORAGE_CACHE["at"] = time.time()
@@ -4892,6 +4922,9 @@ SYSTEM_PREFIXES = ("com.apple.",)
 SKIP_APP_NAMES = {"Safari.app", "Utilities", "DSH NEXT.app"}
 
 
+_DIR_SIZE_TRUNCATED = set()
+
+
 def _dir_size(p: Path, cap_files: int = 200000) -> int:
     total = 0
     n = 0
@@ -4904,6 +4937,10 @@ def _dir_size(p: Path, cap_files: int = 200000) -> int:
         for fn in fns:
             n += 1
             if n > cap_files:
+                try:
+                    _DIR_SIZE_TRUNCATED.add(str(p))
+                except Exception:  # noqa: BLE001
+                    pass
                 return total
             try:
                 total += os.path.getsize(os.path.join(dp, fn))

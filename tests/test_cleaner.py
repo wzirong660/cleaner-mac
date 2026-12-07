@@ -1102,6 +1102,69 @@ class ReviewV283Tests(Base):
             m.Handler._exit_after_uninstall = orig_exit
             srv.shutdown(); srv.server_close()
 
+
+class LowPriorityTests(Base):
+    def test_扫描期间保留项不被复活(self):
+        f = self.home / "Downloads" / "keepme.txt"
+        touch(f, 10)
+        items = [{"id": "i1", "path": str(f), "size": 10, "mtime": f.stat().st_mtime},
+                 {"id": "i2", "path": str(self.home / "其他.txt"), "size": 1, "mtime": 0}]
+        self.ctx.save_ignores([{"path": str(f), "size": 10,
+                                "mtime": f.stat().st_mtime, "when": "x"}])
+        out = m._filter_pending_ignores(self.ctx, items)
+        self.assertEqual([x["id"] for x in out], ["i2"])
+
+    def test_目录大小截断会留标记(self):
+        d = self.home / "manyfiles"
+        d.mkdir()
+        for i in range(5):
+            (d / f"f{i}.txt").write_text("x")
+        m._DIR_SIZE_TRUNCATED.clear()
+        m._dir_size(d, cap_files=1)
+        self.assertIn(str(d), m._DIR_SIZE_TRUNCATED)
+
+    def test_vm_stat解析多格式(self):
+        out1 = ('Mach Virtual Memory Statistics: (page size of 16384 bytes)\n'
+                '"Pages free": 100.\n"Pages wired down": 10.\n'
+                '"File-backed pages": 20.\n')
+        page, st = m._parse_vm_stat(out1)
+        self.assertEqual(page, 16384)
+        self.assertEqual(st["Pages free"], 100)
+        self.assertEqual(st["Pages wired down"], 10)
+        self.assertEqual(st["File-backed pages"], 20)
+        # 没有 page size 行时回退 4096
+        page2, st2 = m._parse_vm_stat('"Pages free": 7.\n')
+        self.assertEqual(page2, 4096)
+        self.assertEqual(st2["Pages free"], 7)
+
+    def test_跨卷移动风格下隔离与撤销(self):
+        import shutil as _sh
+        (self.home / "Downloads").mkdir(parents=True, exist_ok=True)
+        files = []
+        for i in range(20):
+            f = self.home / "Downloads" / f"x{i}.bin"
+            f.write_bytes(b"x" * 100)
+            files.append(f)
+        orig = m.shutil.move
+        qroot = str(self.quarantine)
+        def cross(src, dst):
+            if str(dst).startswith(qroot):
+                _sh.copy2(src, dst)
+                os.unlink(src)
+                return dst
+            return orig(src, dst)
+        m.shutil.move = cross
+        try:
+            r = m.quarantine_batch(self.ctx, [{"path": str(f)} for f in files])
+        finally:
+            m.shutil.move = orig
+        self.assertTrue(r.get("batch"), r)
+        self.assertFalse(any(f.exists() for f in files))
+        u = m.undo_batch(self.ctx, r["batch"])
+        self.assertTrue(u.get("ok"), u)
+        self.assertTrue(all(f.exists() for f in files), "跨卷风格移动后撤销必须全部还原")
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"
