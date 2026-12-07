@@ -1165,6 +1165,39 @@ class LowPriorityTests(Base):
         self.assertTrue(all(f.exists() for f in files), "跨卷风格移动后撤销必须全部还原")
 
 
+
+class MemoryRecorderTests(Base):
+    def test_进程分组(self):
+        ps = ("1024 /Applications/DSH NEXT.app/Contents/MacOS/DSH NEXT\n"
+              "2048 /Applications/DSH NEXT.app/Contents/Frameworks/Helper\n"
+              "512 /Applications/Qoder CN.app/Contents/MacOS/Qoder CN\n"
+              "256 /usr/libexec/some-daemon\n")
+        groups = dict(m._mem_process_groups(ps))
+        self.assertEqual(groups["DSH NEXT"], 3072 * 1024)
+        self.assertEqual(groups["Qoder CN"], 512 * 1024)
+        self.assertEqual(groups["some-daemon"], 256 * 1024)
+
+    def test_记录器启停与峰值(self):
+        try:
+            r = m.mem_recorder_start(self.ctx, 60)
+            self.assertTrue(r["running"])
+            st = r
+            for _ in range(20):
+                time.sleep(0.1)
+                st = m.mem_recorder_status(self.ctx)
+                if st["samples"] >= 1:
+                    break
+            self.assertGreaterEqual(st["samples"], 1, st)
+            self.assertGreater(st["peaks"]["used"], 0, st["peaks"])
+            self.assertTrue((self.state / "memory_samples.jsonl").exists())
+            self.assertTrue(st["peaks"]["groups"], "应记录进程组峰值")
+        finally:
+            m.mem_recorder_stop(self.ctx)
+        st = m.mem_recorder_status(self.ctx)
+        self.assertFalse(st["running"])
+        self.assertGreaterEqual(st["samples"], 1)
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"

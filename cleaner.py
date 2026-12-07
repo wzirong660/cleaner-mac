@@ -2256,7 +2256,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.9.0 · 全部本地运行</div>
+      <div>v2.9.1 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2435,6 +2435,26 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
             macOS 自己管理内存；「释放内存缓存」会强制清掉这些缓存，可能让部分 App 短暂变慢，通常不需要。
           </div>
         </div>
+
+        <div class="hcard" id="memRecCard" style="margin-top:12px">
+          <div class="hhead"><span class="nm">内存记录（开发抓包）</span>
+            <span class="root" id="mrState">未开始</span>
+            <span class="spacer" style="flex:1"></span>
+            <select class="sel" id="mrInterval" style="height:26px">
+              <option value="2">每 2 秒</option>
+              <option value="5" selected>每 5 秒</option>
+              <option value="10">每 10 秒</option>
+              <option value="30">每 30 秒</option>
+            </select>
+            <button class="btn sm primary" id="btnMrStart">开始记录</button>
+            <button class="btn sm" id="btnMrStop" style="display:none">停止</button>
+            <button class="btn sm" id="btnMrReveal">在 Finder 显示</button>
+          </div>
+          <div class="note">只读采样：系统内存 + 各 App 组 RSS。适合记录多浏览器、代码检查模型、后台服务、本地微调时的真实峰值；不参与清理。RSS 含共享内存，仅作对比。</div>
+          <div id="mrStats" style="display:flex;flex-wrap:wrap;gap:16px;margin:8px 0 4px;font-size:12px;color:var(--ink2)"></div>
+          <div id="mrSpark" style="margin:6px 0 8px;min-height:56px"></div>
+          <div id="mrGroups"><div class="empty">开始记录后显示各 App 组峰值</div></div>
+        </div>
       </div>
 
       <!-- ================= 关于 ================= -->
@@ -2442,7 +2462,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.9.0 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.9.1 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -3433,7 +3453,76 @@ async function loadMemory(){
   $("#memTop").innerHTML = (d.top||[]).map(x=>`
     <div class="mrow"><span class="nm">${esc(x.name)}</span>
       <span class="v">${fmt(x.rss)}</span></div>`).join("") || `<div class="empty">读取不到进程占用</div>`;
+  loadMemRecorder();
 }
+
+/* ============================ 内存记录器 ============================ */
+let mrTimer = null;
+const fmtRec = b => b >= 1024**3 ? (b/1024**3).toFixed(1)+" GB" : (b/1024**2).toFixed(0)+" MB";
+async function loadMemRecorder(){
+  const d = await api("/api/memory/recorder");
+  if(!d || !d.ok) return;
+  const p = d.peaks || {};
+  const st = $("#mrState");
+  if(st){
+    st.textContent = d.running ? `记录中 · ${d.samples} 个采样` : (d.samples ? `已停止 · ${d.samples} 个采样` : "未开始");
+    st.style.color = d.running ? "#3a7a4d" : "var(--mute)";
+  }
+  const start = $("#btnMrStart"), stop = $("#btnMrStop");
+  if(start) start.style.display = d.running ? "none" : "";
+  if(stop) stop.style.display = d.running ? "" : "none";
+  const stat = (k,v) => `<span><span style="color:var(--mute)">${k}</span> <b style="font-variant-numeric:tabular-nums">${v}</b></span>`;
+  const stats = $("#mrStats");
+  if(stats) stats.innerHTML = [
+    stat("峰值已用", fmtRec(p.used||0)), stat("峰值压缩", fmtRec(p.compressed||0)),
+    stat("峰值 Swap", fmtRec(p.swap||0)), stat("最低空闲", fmtRec(p.free_min||0)),
+    stat("记录时长", d.running ? (d.duration >= 60 ? Math.round(d.duration/60)+" 分钟" : d.duration+" 秒") : "—")
+  ].join("");
+  const hist = d.history || [];
+  const spark = $("#mrSpark");
+  if(spark){
+    if(hist.length > 1){
+      const vals = hist.map(x=>x.used);
+      const lo = Math.min(...vals), hi = Math.max(...vals), span = Math.max(1, hi - lo);
+      const W = 520, H = 56, step = W/(vals.length-1);
+      const yFor = v => (H - 7 - ((v - lo) / span) * (H - 14)).toFixed(1);
+      const path = vals.map((v,i)=>`${i?"L":"M"}${(i*step).toFixed(1)},${yFor(v)}`).join(" ");
+      const area = `${path} L${W},${H} L0,${H} Z`;
+      spark.innerHTML = `<svg width="100%" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="display:block;overflow:visible">
+        <path d="${area}" fill="var(--accent)" opacity="0.10"></path>
+        <path d="${path}" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round"></path>
+        <line x1="0" y1="${H}" x2="${W}" y2="${H}" stroke="var(--line)" stroke-width="1"></line></svg>
+        <div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--mute)"><span>${fmtRec(lo)}</span><span>最近 ${hist.length} 个采样</span><span>${fmtRec(hi)}</span></div>`;
+    } else {
+      spark.innerHTML = `<div class="empty" style="padding:12px 0">${d.running ? "等待第一个采样…" : "开始记录后显示曲线"}</div>`;
+    }
+  }
+  const groups = $("#mrGroups");
+  if(groups){
+    const gs = (p.groups || []).slice(0, 10);
+    groups.innerHTML = gs.length
+      ? gs.map((g,i)=>`<div class="mrow"><span class="nm">${i+1}. ${esc(g.name)}</span><span class="v">${fmtRec(g.rss)}</span></div>`).join("")
+      : `<div class="empty">开始记录后显示各 App 组峰值</div>`;
+  }
+  clearTimeout(mrTimer);
+  if(d.running && S.tab === "storage") mrTimer = setTimeout(loadMemRecorder, 2500);
+}
+$("#btnMrStart").onclick = async () => {
+  const iv = Number($("#mrInterval").value) || 5;
+  const r = await api("/api/memory/recorder/start", {interval: iv});
+  toast(r.ok ? `开始记录内存（每 ${iv} 秒）` : "启动失败：" + (r.error||""));
+  await loadMemRecorder();
+};
+$("#btnMrStop").onclick = async () => {
+  const r = await api("/api/memory/recorder/stop", {});
+  toast(r.ok ? "已停止记录" : "停止失败：" + (r.error||""));
+  await loadMemRecorder();
+};
+$("#btnMrReveal").onclick = async () => {
+  const d = await api("/api/memory/recorder");
+  if(d && d.path){ await api("/api/reveal", {path: d.path}); }
+};
+
 async function loadMemsweep(){
   const d = await api("/api/memsweep");
   const txt = $("#msText"), tg = $("#btnMsToggle"), run = $("#btnMsRun");
@@ -3696,6 +3785,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(memory_info(self.ctx))
             except Exception as exc:  # noqa: BLE001
                 self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/memory/recorder":
+            try:
+                self._json(mem_recorder_status(self.ctx))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
         elif path == "/api/organize/plan":
             try:
                 from urllib.parse import parse_qs
@@ -3830,6 +3924,14 @@ class Handler(BaseHTTPRequestHandler):
                 res = memsweep_run(self.ctx)
             elif path == "/api/memory/purge":
                 res = memory_purge(self.ctx)
+            elif path == "/api/memory/recorder/start":
+                try:
+                    iv = float(payload.get("interval") or 5)
+                except (TypeError, ValueError):
+                    iv = 5.0
+                res = mem_recorder_start(self.ctx, iv)
+            elif path == "/api/memory/recorder/stop":
+                res = mem_recorder_stop(self.ctx)
             elif path == "/api/harness/clean":
                 res = harness_clean(self.ctx, payload.get("tool") or "",
                                     payload.get("keys") or [])
@@ -4445,6 +4547,155 @@ def memory_purge(ctx: Ctx) -> dict:
     ok, err = _run_admin("/usr/bin/purge")
     ctx.log(f"memory purge: {'ok' if ok else err}")
     return {"ok": ok, "error": None if ok else err}
+
+
+
+# --------------------------------------------------------------------------
+# 内存记录器（只读采样：系统内存 + 各 App 组 RSS）
+# --------------------------------------------------------------------------
+_MEM_REC_LOCK = threading.RLock()
+_MEM_REC = {
+    "running": False, "thread": None, "stop": None,
+    "interval": 5.0, "started": 0.0, "samples": 0,
+    "last": None, "history": [], "peaks": {},
+    "path": None, "error": "",
+}
+_APP_BUNDLE_RE = re.compile(r"/([^/]+\.app)/")
+
+
+def _mem_group_name(comm: str) -> str:
+    m = _APP_BUNDLE_RE.search(comm or "")
+    if m:
+        return m.group(1)[:-4]          # 去掉 .app，同一 App 的所有 Helper 归一组
+    base = os.path.basename(comm or "")
+    return base or "unknown"
+
+
+def _mem_process_groups(ps_text: str):
+    groups = {}
+    for line in (ps_text or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            rss = int(parts[0]) * 1024
+        except ValueError:
+            continue
+        name = _mem_group_name(parts[1])
+        groups[name] = groups.get(name, 0) + rss
+    return sorted(groups.items(), key=lambda kv: -kv[1])
+
+
+def _mem_rec_sample(ctx: Ctx) -> dict:
+    info = memory_info(ctx)
+    try:
+        ps_out = subprocess.run(["/bin/ps", "-Ao", "rss=,comm="],
+                                capture_output=True, text=True, timeout=10).stdout
+    except Exception:  # noqa: BLE001
+        ps_out = ""
+    groups = [{"name": n, "rss": r} for n, r in _mem_process_groups(ps_out)[:12]]
+    return {"t": time.time(), "when": now_str(),
+            "total": info.get("total", 0), "used": info.get("used", 0),
+            "app": info.get("app", 0), "wired": info.get("wired", 0),
+            "compressed": info.get("compressed", 0), "cached": info.get("cached", 0),
+            "free": info.get("free", 0), "swap": info.get("swap_used", 0),
+            "pressure": info.get("pressure", "unknown"), "groups": groups}
+
+
+def _mem_rec_apply(sample: dict):
+    with _MEM_REC_LOCK:
+        if not _MEM_REC["running"]:
+            return
+        _MEM_REC["samples"] += 1
+        _MEM_REC["last"] = sample
+        hist = _MEM_REC["history"]
+        hist.append({"t": sample["t"], "used": sample["used"], "cached": sample["cached"],
+                     "swap": sample["swap"], "pressure": sample["pressure"]})
+        if len(hist) > 180:
+            del hist[:len(hist) - 180]
+        p = _MEM_REC["peaks"]
+        p["used"] = max(p.get("used", 0), sample["used"])
+        p["compressed"] = max(p.get("compressed", 0), sample["compressed"])
+        p["swap"] = max(p.get("swap", 0), sample["swap"])
+        p["free_min"] = min(p.get("free_min", sample["free"]), sample["free"])
+        pg = p.setdefault("groups", {})
+        for g in sample["groups"]:
+            pg[g["name"]] = max(pg.get(g["name"], 0), g["rss"])
+        if len(pg) > 60:
+            top = sorted(pg.items(), key=lambda kv: -kv[1])[:60]
+            p["groups"] = dict(top)
+        path = _MEM_REC.get("path")
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(sample, ensure_ascii=False) + "\n")
+                if os.path.getsize(path) > 20 * 1024 * 1024:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
+
+
+def _mem_rec_loop(ctx: Ctx, interval: float):
+    stop = _MEM_REC.get("stop")
+    while True:
+        try:
+            _mem_rec_apply(_mem_rec_sample(ctx))
+        except Exception as exc:  # noqa: BLE001
+            with _MEM_REC_LOCK:
+                _MEM_REC["error"] = str(exc)[:200]
+        if stop is not None and stop.wait(interval):
+            break
+
+
+def mem_recorder_status(ctx: Ctx) -> dict:
+    with _MEM_REC_LOCK:
+        running = bool(_MEM_REC["running"])
+        started = _MEM_REC["started"] or 0
+        peaks = dict(_MEM_REC["peaks"])
+        peaks["groups"] = [{"name": n, "rss": r} for n, r in
+                           sorted((peaks.get("groups") or {}).items(), key=lambda kv: -kv[1])[:12]]
+        path = _MEM_REC.get("path") or str(ctx.state_dir / "memory_samples.jsonl")
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        return {"ok": True, "running": running, "interval": _MEM_REC["interval"],
+                "started": started, "duration": int(time.time() - started) if running and started else 0,
+                "samples": _MEM_REC["samples"], "peaks": peaks,
+                "current": _MEM_REC["last"], "history": list(_MEM_REC["history"]),
+                "path": path, "size": size, "error": _MEM_REC["error"]}
+
+
+def mem_recorder_start(ctx: Ctx, interval=5.0) -> dict:
+    with _MEM_REC_LOCK:
+        if _MEM_REC["running"]:
+            return mem_recorder_status(ctx)
+        try:
+            interval = max(1.0, min(30.0, float(interval or 5)))
+        except (TypeError, ValueError):
+            interval = 5.0
+        stop = threading.Event()
+        path = str(ctx.state_dir / "memory_samples.jsonl")
+        _MEM_REC.update({"running": True, "stop": stop, "interval": interval,
+                         "started": time.time(), "samples": 0, "last": None,
+                         "history": [], "peaks": {}, "path": path, "error": ""})
+        t = threading.Thread(target=_mem_rec_loop, args=(ctx, interval), daemon=True)
+        _MEM_REC["thread"] = t
+        t.start()
+    ctx.log(f"memory recorder started: interval={interval}s path={path}")
+    return mem_recorder_status(ctx)
+
+
+def mem_recorder_stop(ctx: Ctx) -> dict:
+    with _MEM_REC_LOCK:
+        stop = _MEM_REC.get("stop")
+        if stop is not None:
+            stop.set()
+        _MEM_REC["running"] = False
+        _MEM_REC["thread"] = None
+        _MEM_REC["stop"] = None
+    ctx.log("memory recorder stopped")
+    return mem_recorder_status(ctx)
 
 
 # --------------------------------------------------------------------------
