@@ -1122,11 +1122,23 @@ def tx_undo(ctx: Ctx, bid: str) -> dict:
         if not mf.is_file():
             return {"ok": False, "error": "找不到批次清单"}
         manifest = _load_json(mf, {}) or {}
-        restored = failed = 0
+        restored = failed = refused = 0
         failures = []
+        refusals = []
         admin_entries = []
         parents = set()
         kind = row.get("kind") or "manual"
+        # N13：撤销与整理白名单使用同一份范围（家目录 ∪ roots），并锚定到批次记录目录
+        scope = [ctx.home] + list(ctx.roots or [])
+        anchors = []
+        if row.get("dir"):
+            anchors.append(Path(row["dir"]))
+        if kind == "ai-archive":
+            ad = ctx.config.get("ai_artifact_dir")
+            if ad:
+                anchors.append(Path(os.path.expanduser(str(ad))))
+        anchors = [d for d in anchors if is_under(d, scope)] or scope
+        refused = 0
         for e in manifest.get("entries") or []:
             if "error" in e and not e.get("still_quarantined"):
                 continue
@@ -1134,13 +1146,16 @@ def tx_undo(ctx: Ctx, bid: str) -> dict:
             if not dst.exists():
                 continue
             if kind in ("organize", "ai-archive"):
-                if not (is_under(dst, [ctx.home]) and is_under(src, [ctx.home])):
-                    failed += 1
-                    failures.append(f"{dst}：不在家目录内，已跳过")
+                # organize：源与目标都在批次目录；ai-archive：目标是归档目录，源可在家目录/扫描根内
+                dst_ok = is_under(dst, anchors)
+                src_ok = is_under(src, anchors) if kind == "organize" else is_under(src, scope)
+                if not (dst_ok and src_ok):
+                    refused += 1
+                    refusals.append(f"{dst}：超出本批次记录的范围，已跳过")
                     continue
             elif not _under_dir(dst, ctx.quarantine_dir):
-                failed += 1
-                failures.append(f"{dst}：不在本批次隔离区内，已跳过")
+                refused += 1
+                refusals.append(f"{dst}：不在本批次隔离区内，已跳过")
                 continue
             if e.get("admin"):
                 admin_entries.append(e)
@@ -1177,13 +1192,23 @@ def tx_undo(ctx: Ctx, bid: str) -> dict:
                 else:
                     failed += 1
                     failures.append(f"{e['dst']}：{err or '管理员操作失败'}")
-        if failed:
+        if failed or refused:
             manifest["last_undo"] = {"when": now_str(), "restored": restored,
-                                     "failed": failed, "failures": failures[:10]}
+                                     "failed": failed, "refused": refused,
+                                     "failures": failures[:10], "refusals": refusals[:10]}
             _save_json(mf, manifest)
-            ctx.log(f"tx undo {bid} PARTIAL: restored={restored} failed={failed}")
+            if refused and not failed:
+                err = ("这批的目录已不在允许范围内，无法撤销（记录已保留，可删除记录）；"
+                       + "；".join(refusals[:3]))
+            elif failed and not refused:
+                err = ("部分文件没能恢复，批次已保留（可再试一次）；"
+                       + "；".join(failures[:3]))
+            else:
+                err = ("部分文件没恢复/超出范围，批次已保留；"
+                       + "；".join((failures + refusals)[:3]))
+            ctx.log(f"tx undo {bid} PARTIAL: restored={restored} failed={failed} refused={refused}")
             return {"ok": False, "restored": restored, "failed": failed,
-                    "error": "部分文件没能恢复，批次已保留（可再试一次）；" + "；".join(failures[:3])}
+                    "refused": refused, "error": err}
         kind = row.get("kind") or "manual"
         if kind in ("organize", "ai-archive"):
             for d in sorted(parents, key=lambda x: len(x.parts), reverse=True):
@@ -1233,6 +1258,29 @@ def tx_purge(ctx: Ctx, bid: str) -> dict:
         ctx.log(f"tx purge {bid}: {row.get('count', 0)} entries")
         return {"ok": True, "batch": bid, "count": row.get("count", 0),
                 "bytes": row.get("bytes", 0)}
+
+
+def tx_discard(ctx: Ctx, bid: str) -> dict:
+    """丢弃 organize / ai-archive 批次记录（文件保持现状，不再可撤销）。"""
+    with _QUARANTINE_LOCK:
+        if not _batch_id_ok(bid):
+            return {"ok": False, "error": "非法批次号"}
+        row = _tx_find(ctx, bid)
+        if row is None:
+            return {"ok": False, "error": "批次不存在"}
+        kind = row.get("kind") or "manual"
+        if kind not in ("organize", "ai-archive"):
+            return {"ok": False, "error": "只有整理/归档批次可以删除记录"}
+        mf = Path(row["manifest"])
+        if not _tx_manifest_ok(ctx, mf):
+            return {"ok": False, "error": "非法批次路径"}
+        try:
+            mf.unlink(missing_ok=True)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        _tx_drop(ctx, bid)
+        ctx.log(f"tx discard {bid} ({kind})")
+        return {"ok": True, "batch": bid, "kind": kind, "msg": "记录已删除，文件保持现状"}
 
 
 def tx_list(ctx: Ctx, kind=None) -> list:
@@ -1933,7 +1981,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.8.2 · 全部本地运行</div>
+      <div>v2.8.3 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2119,7 +2167,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.8.2 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.8.3 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -2816,12 +2864,21 @@ async function loadOrgBatches(){
       <button class="btn sm" data-org-undo="${esc(b.batch)}">撤销</button></div>`).join("")}
   </div>`;
   box.onclick = async e => {
-    const b = e.target.closest("[data-org-undo]");
-    if(!b) return;
-    if(!await askConfirm("撤销这次整理？文件会全部移回原位。")) return;
-    const r = await api("/api/organize/undo", {batch: b.dataset.orgUndo});
-    toast(r.ok ? `已撤销，恢复 ${r.restored} 个文件` : "撤销失败：" + (r.error||""));
-    await loadOrgBatches();
+    const u = e.target.closest("[data-org-undo]");
+    if(u){
+      if(!await askConfirm("撤销这次整理？文件会全部移回原位。")) return;
+      const r = await api("/api/organize/undo", {batch: u.dataset.orgUndo});
+      toast(r.ok ? `已撤销，恢复 ${r.restored} 个文件` : "撤销失败：" + (r.error||""));
+      await loadOrgBatches();
+      return;
+    }
+    const d = e.target.closest("[data-org-discard]");
+    if(d){
+      if(!await askConfirm("只删除这条整理记录？文件不会被移回，也不再能撤销。", {danger:true, ok:"删除记录"})) return;
+      const r = await api("/api/organize/discard", {batch: d.dataset.orgDiscard});
+      toast(r.ok ? "记录已删除（文件保持现状）" : "删除失败：" + (r.error||""));
+      await loadOrgBatches();
+    }
   };
 }
 async function pickOrgFolder(){
@@ -3501,6 +3558,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/organize/apply":
                 res = organize_apply(self.ctx, payload.get("dir") or "",
                                      payload.get("rule") or "ext")
+            elif path == "/api/organize/discard":
+                res = tx_discard(self.ctx, payload.get("batch") or "")
             elif path == "/api/organize/undo":
                 res = organize_undo(self.ctx, payload.get("batch") or "")
             elif path == "/api/pick-folder":
@@ -3537,6 +3596,8 @@ class Handler(BaseHTTPRequestHandler):
                 res = ({"ok": False, "error": batch["error"]} if batch.get("error")
                        else {"ok": True, "batch": batch["batch"],
                              "count": batch.get("count", 0), "bytes": batch.get("bytes", 0)})
+            elif path == "/api/ai-artifacts/discard":
+                res = tx_discard(self.ctx, payload.get("batch") or "")
             elif path == "/api/ai-artifacts/undo":
                 res = ai_undo(self.ctx, payload.get("batch") or "")
             elif path == "/api/reveal":

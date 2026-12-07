@@ -960,9 +960,10 @@ class ReviewV282Tests(Base):
         self.assertEqual(sorted(x.name for x in d.iterdir()), ["a.png", "b.pdf"])
 
     def test_点号批次号被拒(self):
-        for bad in (".", "..", "..."):
+        for bad in (".", "..", "...", "1abc", "-x", "_x", "a" * 200, "../../victim"):
             r = m.tx_undo(self.ctx, bad)
             self.assertFalse(r.get("ok"), bad)
+            self.assertIn("非法批次号", r.get("error", ""), bad)
 
     def test_manifest条目越界不撤销(self):
         outside = self.home / "外部目标.txt"
@@ -1003,6 +1004,103 @@ class ReviewV282Tests(Base):
         self.assertFalse(ok)
         self.assertFalse(started, "卸载失败时不能启动退出线程")
 
+
+
+class ReviewV283Tests(Base):
+    def test_整理_家目录外的root可撤销(self):
+        ext = self.tmp / "外接盘"
+        ext.mkdir()
+        (ext / "a.pdf").write_text("x")
+        (ext / "b.png").write_text("x")
+        self.ctx.roots = [self.home, ext]
+        r = m.organize_apply(self.ctx, str(ext), "ext")
+        self.assertTrue(r.get("ok"), r)
+        u = m.organize_undo(self.ctx, r["batch"])
+        self.assertTrue(u.get("ok"), u)
+        self.assertEqual(u.get("restored"), 2)
+        self.assertTrue((ext / "a.pdf").exists())
+
+    def test_AI归档目录在家目录外可撤销(self):
+        ext = self.tmp / "外接盘"
+        ext.mkdir()
+        self.ctx.roots = [self.home, ext]
+        self.ctx.config["ai_artifact_dir"] = str(ext / "AI产物")
+        src = self.home / "Desktop" / "笔记.md"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("x")
+        r = m.ai_archive(self.ctx, [str(src)])
+        self.assertTrue(r.get("ok"), r)
+        u = m.ai_undo(self.ctx, r["batch"])
+        self.assertTrue(u.get("ok"), u)
+        self.assertTrue(src.exists(), "家目录外的归档目录也要能撤销")
+
+    def test_整理空目录给出明确错误(self):
+        r = m.organize_plan(self.ctx, "")
+        self.assertFalse(r.get("ok"))
+        self.assertIn("请先选择一个具体文件夹", r.get("error", ""))
+
+    def test_整理批次可以删除记录(self):
+        d = self.home / "丢弃测试"
+        d.mkdir()
+        (d / "a.txt").write_text("x")
+        r = m.organize_apply(self.ctx, str(d), "ext")
+        self.assertTrue(r.get("ok"))
+        rd = m.tx_discard(self.ctx, r["batch"])
+        self.assertTrue(rd.get("ok"), rd)
+        self.assertNotIn(r["batch"], [x["id"] for x in self.ctx.batches()])
+        self.assertTrue((d / "文档" / "a.txt").exists(), "丢弃记录不能动文件")
+
+    def test_越界撤销给出不可重试文案(self):
+        outside = self.home / "外部.txt"
+        outside.write_text("x")
+        home_file = self.home / "Downloads" / "victim.txt"
+        touch(home_file, 10)
+        bid = "manual-planted2"
+        mf = self.quarantine / bid / "manifest.json"
+        mf.parent.mkdir(parents=True)
+        mf.write_text(json.dumps({"batch": bid, "kind": "manual",
+                                  "entries": [{"src": str(home_file), "dst": str(outside),
+                                               "size": 1, "is_dir": False}]}))
+        rows = self.ctx.batches()
+        rows.append({"id": bid, "kind": "manual", "when": "2026-01-01 00:00:00",
+                     "count": 1, "bytes": 1})
+        self.ctx.save_batches(rows)
+        r = m.tx_undo(self.ctx, bid)
+        self.assertFalse(r.get("ok"))
+        self.assertGreaterEqual(r.get("refused", 0), 1)
+        self.assertIn("无法撤销", r.get("error", ""), r)
+        self.assertTrue(outside.exists())
+
+    def test_自卸载路由失败不启动退出线程(self):
+        import http.client, threading, time
+        from http.server import ThreadingHTTPServer
+        m.Handler.ctx = self.ctx
+        m.Handler.token = "route-tok"
+        orig_uninstall = m.Handler._self_uninstall
+        orig_exit = m.Handler._exit_after_uninstall
+        started = []
+        def fake_uninstall(self):
+            self._json({"ok": False, "error": "mock 卸载失败"})
+            return False
+        m.Handler._self_uninstall = fake_uninstall
+        m.Handler._exit_after_uninstall = lambda self: started.append(True)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), m.Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("POST", "/api/self-uninstall", body=b"{}",
+                      headers={"Content-Type": "application/json",
+                               "X-Cleaner-Token": "route-tok"})
+            r = c.getresponse(); body = r.read().decode("utf-8"); c.close()
+            self.assertEqual(r.status, 200, body)
+            self.assertIn('"ok":false', body.replace(" ", ""))
+            time.sleep(0.9)
+            self.assertFalse(started, "路由层卸载失败也不能启动退出线程")
+        finally:
+            m.Handler._self_uninstall = orig_uninstall
+            m.Handler._exit_after_uninstall = orig_exit
+            srv.shutdown(); srv.server_close()
 
 class PurgeTests(Base):
     def _make_batch(self, bid):
