@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.8.4 — 2026-12-07
+
+- 修复完全磁盘访问检测：macOS 27 已移除用户级 `~/Library/Application Support/com.apple.TCC/TCC.db`，
+  旧检测永远返回「未知」。改为检测系统级 `/Library/Application Support/com.apple.TCC/TCC.db`
+  的可读性（`os.access`，不打开文件、不会弹 TCC 窗口）
+- 真机在确认已授权后才探测桌面/文稿/下载；未授权仍不做主动探测
+- 说明：ad-hoc 签名下每次重编译都会改变 cdhash，TCC 授权与 cdhash 绑定；
+  重编译后需在「完全磁盘访问」里移除并重新添加 App（否则 TCC 会拒绝：code requirement 不匹配）
+- 测试 85 个
+
 ## v2.8.3 — 2026-12-07
 
 - **N13（Medium）**：撤销范围与整理白名单统一为「家目录 ∪ roots」，并锚定到批次记录目录

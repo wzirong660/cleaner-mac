@@ -1981,7 +1981,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.8.3 · 全部本地运行</div>
+      <div>v2.8.4 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2167,7 +2167,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.8.3 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.8.4 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -3903,34 +3903,39 @@ def permission_status(ctx: Ctx) -> dict:
         except OSError:
             return None
 
-    # 只用 TCC.db 判断 FDA：打开文件失败会返回 EPERM，不会触发系统授权弹窗。
-    # 不要探测 ~/Library/Mail、Messages：os.listdir 会弹出 TCC 对话框并阻塞。
-    probes = [
-        home / "Library/Application Support/com.apple.TCC/TCC.db",
-    ]
+    # macOS 27 起用户级 TCC.db 已不存在，只剩系统级 /Library/.../TCC.db。
+    # 对系统 TCC.db 用 os.access 判断：不需要打开文件，不会触发 TCC 弹窗，
+    # 有完全磁盘访问时返回 True，没有时返回 False。
+    user_tcc = home / "Library/Application Support/com.apple.TCC/TCC.db"
+    sys_tcc = Path("/Library/Application Support/com.apple.TCC/TCC.db")
     granted = None
-    for p in probes:
+    if user_tcc.exists():
         try:
-            with open(p, "rb") as f:
+            with open(user_tcc, "rb") as f:
                 f.read(1)
             granted = True
-            break
-        except FileNotFoundError:
-            continue
         except PermissionError:
             granted = False
-            break
         except OSError:
-            granted = False          # 大多数情况下是 EPERM/未授权
-            break
+            granted = False
+    elif sys_tcc.exists():
+        try:
+            is_real = home.resolve() == Path.home().resolve()
+        except OSError:
+            is_real = False
+        if is_real:
+            try:
+                granted = bool(os.access(sys_tcc, os.R_OK))
+            except OSError:
+                granted = None
     try:
         is_real_home = home.resolve() == Path.home().resolve()
     except OSError:
         is_real_home = False
-    if is_real_home:
-        # 真机上一律不主动 scandir 受保护目录：os.scandir 会触发 TCC 弹窗并阻塞请求
+    if is_real_home and granted is not True:
+        # 未确认完全磁盘访问时不 scandir 受保护目录：会触发 TCC 弹窗并阻塞请求
         folders = {"desktop": None, "documents": None, "downloads": None}
-        note = "已关闭文件夹主动探测（避免反复弹权限窗）；需要完整扫描请开启完全磁盘访问"
+        note = "未确认完全磁盘访问时不做文件夹探测（避免反复弹权限窗）"
     else:
         folders = {
             "desktop": can_list(home / "Desktop"),
