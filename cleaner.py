@@ -1978,6 +1978,264 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
   .actionbar{left:64px}
   .unwrap{grid-template-columns:1fr}
 }
+
+/* ==========================================================================
+   v2.9 视觉精修（覆盖层，不动结构/JS）
+   设计语言：暖纸感、低对比边框、克制阴影、清晰层级、120ms 微交互
+   ========================================================================== */
+:root{
+  color-scheme: light dark;
+  --bg:#f3f0e9;
+  --panel:#faf7f0;
+  --card:#fffdf8;
+  --ink:#241f19;
+  --ink2:#5f574c;
+  --mute:#8f8678;
+  --line:#e5ded0;
+  --line2:#f0ebdf;
+  --accent:#6d563a;
+  --accent-deep:#57452e;
+  --accent-ink:#fffaf0;
+  --accent-soft:color-mix(in srgb, var(--accent) 12%, transparent);
+  --good:#376b4c;
+  --warn:#9a6a19;
+  --bad:#a24330;
+  --r:14px;
+  --r-sm:10px;
+  --shadow:0 1px 1px rgba(48,36,20,.04), 0 8px 24px -12px rgba(48,36,20,.18);
+  --shadow-md:0 2px 4px rgba(48,36,20,.05), 0 18px 40px -18px rgba(48,36,20,.28);
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#171513; --panel:#1f1c19; --card:#26221e; --ink:#f1ece2; --ink2:#c8c0b2;
+    --mute:#92897b; --line:#352f28; --line2:#2c2722;
+    --accent:#d8bd95; --accent-deep:#c7a97e; --accent-ink:#241d14;
+    --accent-soft:color-mix(in srgb, var(--accent) 16%, transparent);
+    --shadow:0 1px 1px rgba(0,0,0,.4), 0 10px 30px -14px rgba(0,0,0,.7);
+    --shadow-md:0 2px 6px rgba(0,0,0,.45), 0 24px 50px -20px rgba(0,0,0,.8);
+  }
+}
+html,body{height:100%}
+body{
+  background:
+    radial-gradient(1100px 700px at 8% -12%, color-mix(in srgb, #fff 55%, transparent) 0%, transparent 55%),
+    radial-gradient(900px 620px at 108% 4%, color-mix(in srgb, var(--accent) 7%, transparent) 0%, transparent 52%),
+    var(--bg);
+  font-family:var(--sans);
+  font-size:13.5px;
+  line-height:1.7;
+  letter-spacing:.005em;
+}
+@media (prefers-color-scheme:dark){
+  body{background:
+    radial-gradient(1000px 700px at 10% -10%, color-mix(in srgb, #fff 5%, transparent) 0%, transparent 55%),
+    radial-gradient(800px 600px at 105% 0%, color-mix(in srgb, var(--accent) 9%, transparent) 0%, transparent 50%),
+    var(--bg);}
+}
+::selection{background:color-mix(in srgb, var(--accent) 26%, transparent);color:var(--ink)}
+:focus-visible{outline:2px solid color-mix(in srgb,var(--accent) 52%, transparent);outline-offset:2px;border-radius:6px}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--mute) 26%, transparent);border-radius:8px;border:3px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--mute) 40%, transparent);background-clip:padding-box}
+::-webkit-scrollbar-track{background:transparent}
+
+/* 侧边栏 */
+.sidebar{
+  width:224px;flex:0 0 224px;
+  background:color-mix(in srgb, var(--panel) 94%, transparent);
+  border-right:1px solid color-mix(in srgb,var(--line) 90%, transparent);
+  padding:16px 12px 12px;
+  backdrop-filter:blur(18px);
+}
+.brand{padding:4px 8px 16px;gap:11px}
+.brand img{width:36px;height:36px;border-radius:10px;box-shadow:0 6px 16px -8px rgba(48,36,20,.5),0 1px 0 rgba(255,255,255,.35) inset}
+.brand b{font-size:14.5px;font-weight:680;letter-spacing:.2px}
+.brand small{font-size:10.5px;letter-spacing:.4px;text-transform:uppercase;margin-top:1px}
+nav{gap:2px}
+.nav-btn{
+  padding:8px 10px;border-radius:10px;color:var(--ink2);font-weight:520;
+  transition:background .12s ease,color .12s ease,transform .12s ease;
+}
+.nav-btn:hover{background:color-mix(in srgb,var(--accent) 7%, transparent);color:var(--ink)}
+.nav-btn.active{
+  background:linear-gradient(180deg,var(--accent),var(--accent-deep));
+  color:var(--accent-ink);font-weight:620;
+  box-shadow:0 8px 20px -12px color-mix(in srgb,var(--accent) 75%, transparent), 0 1px 0 rgba(255,255,255,.18) inset;
+}
+.nav-btn.active .n{opacity:.9}
+.nav-btn .ico{width:19px;font-size:15px;filter:saturate(.9)}
+.sidebar-foot{border-top:1px solid var(--line2);padding-top:12px;font-size:11px;letter-spacing:.01em}
+.side-help{border-radius:9px}
+
+/* 顶栏 */
+.head{padding:20px 28px 10px;align-items:center}
+.head h1{font-size:20px;font-weight:680;letter-spacing:-.01em}
+.head .sub{font-size:11.5px;letter-spacing:.02em;color:var(--mute)}
+.content{padding:8px 28px 100px}
+.actionbar{left:224px;padding:12px 28px;border-top:1px solid var(--line);
+  background:color-mix(in srgb,var(--card) 82%, transparent);backdrop-filter:blur(20px) saturate(120%);
+  box-shadow:0 -10px 30px -22px rgba(48,36,20,.35)}
+
+/* 指标卡 */
+.cards{gap:12px;margin-bottom:16px}
+.card{padding:13px 15px;border-radius:var(--r);border-color:color-mix(in srgb,var(--line) 86%, transparent);
+  background:linear-gradient(180deg,color-mix(in srgb,var(--card) 92%, #fff) 0%, var(--card) 100%);
+  transition:transform .14s ease, box-shadow .14s ease, border-color .14s ease}
+.card:hover{transform:translateY(-1px);box-shadow:var(--shadow-md);border-color:color-mix(in srgb,var(--accent) 22%, var(--line))}
+.card .k{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--mute)}
+.card .v{font-size:21px;font-weight:680;letter-spacing:-.02em;margin-top:2px}
+.card .v small{font-size:11px;letter-spacing:0}
+
+/* 提示 / 分组 / 行 */
+.notice{border-radius:12px;box-shadow:0 1px 0 rgba(255,255,255,.4) inset}
+.group,.hcard,.aisec,.stcats,.donut-wrap,.detail,.applist,.about .box{
+  border-color:color-mix(in srgb,var(--line) 88%, transparent);
+  box-shadow:var(--shadow);
+}
+.group{transition:box-shadow .14s ease}
+.group:hover{box-shadow:var(--shadow-md)}
+.group-head{padding:12px 15px;border-bottom-color:var(--line2)}
+.group-head .t{font-weight:640;letter-spacing:-.005em}
+.rows{max-height:min(380px,52vh)}
+.row{padding:9px 15px;transition:background .12s ease}
+.row:hover{background:color-mix(in srgb,var(--accent) 6%, transparent)}
+.row .p{font-family:var(--mono);font-size:11px;line-height:1.55}
+.row .why{font-size:11px}
+.tag,.safety,.aibadge{border:1px solid transparent;font-weight:560;letter-spacing:.02em;
+  padding:1px 7px;border-radius:6px}
+.safety.safe{background:color-mix(in srgb,var(--good) 12%, transparent);color:var(--good);border-color:color-mix(in srgb,var(--good) 18%, transparent)}
+.safety.review,.tag.caution{background:color-mix(in srgb,var(--warn) 13%, transparent);color:var(--warn);border-color:color-mix(in srgb,var(--warn) 20%, transparent)}
+.safety.risky,.safety.unsafe,.tag.no{background:color-mix(in srgb,var(--bad) 12%, transparent);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 18%, transparent)}
+.safety.none,.tag.sys{background:color-mix(in srgb,var(--mute) 10%, transparent);color:var(--mute)}
+.tag.ok{background:color-mix(in srgb,var(--good) 12%, transparent);color:var(--good);border-color:color-mix(in srgb,var(--good) 18%, transparent)}
+.empty{padding:52px 0;font-size:12.5px;letter-spacing:.02em;opacity:.9}
+.expl .body2{background:color-mix(in srgb,var(--panel) 80%, transparent);border-color:var(--line2);border-radius:10px}
+.expl .more,.expl .more-left,.reveal{border-bottom-color:color-mix(in srgb,var(--accent) 35%, transparent)}
+.expl .more:hover,.expl .more-left:hover,.reveal:hover{color:var(--ink)}
+
+/* 按钮 */
+.btn{height:32px;padding:0 14px;border-radius:var(--r-sm);border-color:var(--line);
+  background:var(--card);color:var(--ink);font-weight:550;letter-spacing:.01em;
+  transition:background .12s ease,border-color .12s ease,transform .08s ease,box-shadow .12s ease}
+.btn:hover{background:color-mix(in srgb,var(--accent) 6%, var(--card));border-color:color-mix(in srgb,var(--accent) 22%, var(--line))}
+.btn:active{transform:scale(.985)}
+.btn.primary{
+  background:linear-gradient(180deg,var(--accent),var(--accent-deep));
+  border-color:transparent;color:var(--accent-ink);font-weight:620;
+  box-shadow:0 8px 18px -12px color-mix(in srgb,var(--accent) 80%, transparent), 0 1px 0 rgba(255,255,255,.16) inset;
+}
+.btn.primary:hover{filter:brightness(1.05)}
+.btn.ghost:hover{background:color-mix(in srgb,var(--accent) 7%, transparent)}
+.btn.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 24%, var(--line))}
+.btn.danger:hover{background:color-mix(in srgb,var(--bad) 8%, transparent)}
+.btn.sm{height:26px;padding:0 10px;font-size:11.5px;border-radius:8px}
+
+/* 输入 */
+.search input,.toolrow .search,.toolrow .sel{
+  height:34px;border-radius:10px;background:var(--card);border-color:var(--line);
+  font-family:var(--sans);font-size:12.5px;transition:border-color .12s ease,box-shadow .12s ease}
+.search input:focus,.toolrow .search:focus,.toolrow .sel:focus{
+  border-color:color-mix(in srgb,var(--accent) 50%, var(--line));
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%, transparent);outline:none}
+.search{padding:10px 12px}
+input[type=checkbox]{accent-color:var(--accent);width:15px;height:15px}
+
+/* 卸载 / 整理 / AI / 存储 */
+.applist,.detail{padding:15px}
+.app-item{padding:8px 9px;border-radius:10px}
+.app-item:hover{background:color-mix(in srgb,var(--accent) 7%, transparent)}
+.app-item.on{background:linear-gradient(180deg,var(--accent),var(--accent-deep));color:var(--accent-ink);box-shadow:0 6px 16px -12px color-mix(in srgb,var(--accent) 80%, transparent)}
+.app-item.on .a-meta{color:color-mix(in srgb,var(--accent-ink) 72%, transparent)}
+.detail h2{letter-spacing:-.01em}
+.chip{padding:5px 13px;border-radius:999px;font-weight:520}
+.chip.on{background:linear-gradient(180deg,var(--accent),var(--accent-deep));border-color:transparent;color:var(--accent-ink)}
+.orgpath{background:color-mix(in srgb,var(--panel) 78%, transparent);font-size:11.5px}
+.airow,.hrow,.mrow{padding:7px 3px}
+.airow:hover,.hrow:hover,.mrow:hover{background:color-mix(in srgb,var(--accent) 4%, transparent)}
+.aibadge.read{background:color-mix(in srgb,var(--good) 12%, transparent);color:var(--good)}
+.aibadge.unread{background:color-mix(in srgb,var(--warn) 14%, transparent);color:var(--warn)}
+.hcard .hhead .nm,.aihead .t{letter-spacing:-.01em}
+.hinfo{background:color-mix(in srgb,var(--panel) 76%, transparent);border-radius:10px}
+.hsess summary,.ogroup summary{color:var(--accent);font-weight:550}
+.strow{padding:8px 3px}
+.strow .b{height:7px;border-radius:999px}
+.strow .b i{border-radius:999px}
+.donut .ctr b{letter-spacing:-.03em}
+.stbar{height:14px;border-radius:999px;border:0;background:var(--line2)}
+.stbar i{border-radius:999px}
+
+/* 弹层 / 引导 / 遮罩 */
+.ask,.guide{background:color-mix(in srgb, #1c1712 42%, transparent);backdrop-filter:blur(8px) saturate(110%)}
+.ask-box{border-radius:18px;border:1px solid color-mix(in srgb,var(--line) 80%, transparent);
+  box-shadow:0 30px 80px -24px rgba(30,22,12,.45),0 1px 0 rgba(255,255,255,.4) inset;
+  padding:20px 22px 16px;animation:pop .18s cubic-bezier(.2,.9,.3,1)}
+.guide-box{border-radius:22px;border:1px solid color-mix(in srgb,var(--line) 78%, transparent);
+  box-shadow:0 40px 100px -30px rgba(30,22,12,.55),0 1px 0 rgba(255,255,255,.4) inset;
+  animation:pop .22s cubic-bezier(.2,.9,.3,1)}
+@keyframes pop{from{opacity:0;transform:translateY(12px) scale(.985)}to{opacity:1;transform:none}}
+.ask-msg{font-size:13px;line-height:1.85}
+.guide-body h2{letter-spacing:-.015em}
+.guide-body .gicon{background:linear-gradient(160deg,color-mix(in srgb,var(--accent) 20%, transparent),color-mix(in srgb,var(--accent) 8%, transparent));
+  border:1px solid color-mix(in srgb,var(--accent) 16%, transparent);border-radius:14px}
+.guide-body .tip{background:color-mix(in srgb,var(--panel) 80%, transparent);border-radius:10px}
+.dots i{width:6px;height:6px}
+.gx{border-radius:8px}
+.gx:hover{background:color-mix(in srgb,var(--accent) 8%, transparent);color:var(--ink)}
+#toast{border-radius:12px;border:1px solid color-mix(in srgb,var(--line) 40%, transparent);
+  background:color-mix(in srgb,var(--ink) 94%, transparent);color:var(--bg);
+  box-shadow:0 18px 40px -20px rgba(0,0,0,.55);backdrop-filter:blur(14px);font-weight:520}
+#prog{background:transparent;height:3px}
+#prog i{background:linear-gradient(90deg,transparent,var(--accent),transparent);border-radius:999px}
+.nav-btn, .btn, .card, .group, .row, .app-item, .chip {will-change:transform}
+@media (prefers-reduced-motion: reduce){
+  *{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important;scroll-behavior:auto !important}
+}
+
+
+/* ---- v2.9 视觉精修 · 第二层（细节与对比度） ---- */
+:root{--mute:#857b6d;--ink2:#574f45}
+.sidebar{background:linear-gradient(180deg,color-mix(in srgb,var(--panel) 98%, #fff) 0%,var(--panel) 60%,color-mix(in srgb,var(--panel) 94%, var(--bg)) 100%)}
+.nav-btn{position:relative;overflow:visible}
+.nav-btn.active::before{content:"";position:absolute;left:-12px;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;
+  background:color-mix(in srgb,var(--accent) 92%, transparent)}
+.nav-btn.active{box-shadow:0 10px 22px -14px color-mix(in srgb,var(--accent) 85%, transparent),0 1px 0 rgba(255,255,255,.18) inset}
+.head{position:sticky;top:0;z-index:8;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--bg) 92%, transparent) 0%,color-mix(in srgb,var(--bg) 76%, transparent) 100%);
+  backdrop-filter:blur(16px) saturate(120%);border-bottom:1px solid color-mix(in srgb,var(--line) 55%, transparent);
+  padding:16px 28px 11px}
+.content{padding-top:16px}
+.cards .card{background:linear-gradient(180deg,color-mix(in srgb,var(--card) 96%, #fff) 0%,var(--card) 100%);
+  border-color:color-mix(in srgb,var(--line) 80%, transparent)}
+.cards .card .v{letter-spacing:-.025em}
+.legend{padding:8px 11px;border:1px solid color-mix(in srgb,var(--line) 70%, transparent);
+  border-radius:10px;background:color-mix(in srgb,var(--card) 68%, transparent);margin-bottom:12px}
+.tag,.safety,.aibadge{font-weight:620}
+.safety.safe{background:color-mix(in srgb,var(--good) 15%, var(--card));color:color-mix(in srgb,var(--good) 90%, #1c3b28);border-color:color-mix(in srgb,var(--good) 22%, transparent)}
+.safety.review,.tag.caution{background:color-mix(in srgb,var(--warn) 16%, var(--card));color:color-mix(in srgb,var(--warn) 88%, #3d2a08);border-color:color-mix(in srgb,var(--warn) 24%, transparent)}
+.safety.risky,.safety.unsafe,.tag.no{background:color-mix(in srgb,var(--bad) 14%, var(--card));color:color-mix(in srgb,var(--bad) 90%, #3a120b);border-color:color-mix(in srgb,var(--bad) 22%, transparent)}
+.tag.ok{background:color-mix(in srgb,var(--good) 15%, var(--card));color:color-mix(in srgb,var(--good) 90%, #1c3b28);border-color:color-mix(in srgb,var(--good) 22%, transparent)}
+.row{box-shadow:inset 0 0 0 transparent}
+.row:hover{box-shadow:inset 2px 0 0 color-mix(in srgb,var(--accent) 55%, transparent)}
+.group-head{background:linear-gradient(180deg,color-mix(in srgb,var(--panel) 72%, transparent),transparent)}
+input[type=checkbox]{-webkit-appearance:none;appearance:none;width:15px;height:15px;border-radius:4px;
+  border:1.5px solid color-mix(in srgb,var(--mute) 46%, var(--line));background:var(--card);
+  display:inline-grid;place-items:center;cursor:pointer;transition:background .12s,border-color .12s,box-shadow .12s;
+  vertical-align:-2px}
+input[type=checkbox]:hover{border-color:color-mix(in srgb,var(--accent) 55%, var(--line))}
+input[type=checkbox]:checked{background:linear-gradient(180deg,var(--accent),var(--accent-deep));border-color:var(--accent);
+  box-shadow:0 2px 6px -3px color-mix(in srgb,var(--accent) 70%, transparent)}
+input[type=checkbox]:checked::after{content:"";width:4px;height:8px;border:solid var(--accent-ink);border-width:0 1.6px 1.6px 0;
+  transform:rotate(42deg) translate(-.5px,-.5px)}
+input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--accent) 45%, transparent);outline-offset:2px}
+/* 深色模式细节 */
+@media (prefers-color-scheme:dark){
+  .head{background:linear-gradient(180deg,color-mix(in srgb,var(--bg) 94%, transparent) 0%,color-mix(in srgb,var(--bg) 78%, transparent) 100%)}
+  input[type=checkbox]:checked::after{border-color:var(--accent-ink)}
+  .safety.safe{color:#a8d8b9}.safety.review,.tag.caution{color:#e8c98d}.safety.risky,.safety.unsafe,.tag.no{color:#f0b0a0}
+}
+
 </style>
 </head>
 <body>
@@ -1998,7 +2256,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.8.4 · 全部本地运行</div>
+      <div>v2.9.0 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2184,7 +2442,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.8.4 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.9.0 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
