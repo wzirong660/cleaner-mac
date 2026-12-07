@@ -85,7 +85,7 @@ def expand(p: str) -> Path:
 def app_bundle_from(script_path: Path):
     """从脚本路径反推 .app 根；不在 bundle 里返回 None（H1）。"""
     for parent in Path(script_path).resolve().parents:
-        if parent.suffix == ".app":
+        if parent.suffix == ".app" and (parent / "Contents" / "Info.plist").is_file():
             return parent
     return None
 
@@ -130,6 +130,7 @@ DEFAULT_CONFIG = {
                     "site-packages", "dist-packages", "miniconda3", "anaconda3",
                     ".Trash", ".npm", ".conda", ".dsh", ".ssh", ".gnupg",
                     ".cache", ".local", ".gradle", ".m2", ".cargo", ".rustup",
+                    "env", ".env", "virtualenv", "venv-prod", ".direnv",
                     ".Trash", "Library"],
     "prune_prefixes": [
         "~/Library",
@@ -380,6 +381,8 @@ def _walk(ctx: Ctx):
                 if e.is_dir(follow_symlinks=False):
                     if p.name in ctx.prune_names:
                         continue
+                    if (p / "pyvenv.cfg").is_file():
+                        continue        # M12：Python 虚拟环境根，整体视为不可清理
                     if p.name == "__pycache__":
                         try:
                             if age_days(p.stat().st_mtime) < 1:
@@ -388,7 +391,7 @@ def _walk(ctx: Ctx):
                             continue
                         dirs.append(p)      # 记为可清理目录，不再深入
                         continue
-                    if p.name.endswith((".app", ".photoslibrary", ".photolibrary", ".framework", ".bundle")):
+                    if p.name.endswith((".app", ".framework", ".bundle") + _PHOTO_SUFFIXES):
                         continue
                     dirs.append(p)
                     rec(p, depth + 1)
@@ -638,8 +641,7 @@ def scan(ctx: Ctx, dry_run: bool = False):
         if in_ai or (in_loose and hinted):
             add("ai_doc", p, f["size"], f["mtime"],
                 f"AI 一次性文档，{int(age)} 天没看"
-                + ("（AI 产物目录）" if in_ai else ""),
-                sensitive=False)
+                + ("（AI 产物目录）" if in_ai else ""))
 
     # ---- 7. Downloads 整理建议（不删，只归档） ----
     dl = ctx.downloads
@@ -815,14 +817,21 @@ def _rollback_quarantine(ctx: Ctx, moved):
             ctx.log(f"rollback failed {m['dst']} -> {m['src']}: {exc}")
     if admin:
         lines = []
+        targets = {}
+        ts = int(time.time())
         for m in admin:
-            lines.append("mkdir -p " + _shq(Path(m["src"]).parent))
-            lines.append("mv " + _shq(m["dst"]) + " " + _shq(m["src"]) + " || exit 1")
+            src = Path(m["src"])
+            target = src
+            if src.exists():
+                target = src.with_name(src.name + f".restored-{ts}")
+            targets[id(m)] = target
+            lines.append("mkdir -p " + _shq(target.parent))
+            lines.append("mv " + _shq(m["dst"]) + " " + _shq(target) + " || exit 1")
             if m.get("uid") is not None:
-                lines.append("chown -R %d:%d %s" % (int(m["uid"]), int(m.get("gid", 0)), _shq(m["src"])))
+                lines.append("chown -R %d:%d %s" % (int(m["uid"]), int(m.get("gid", 0)), _shq(target)))
         ok, err = _run_admin(" && ".join(lines))
         for m in admin:
-            if ok and Path(m["src"]).exists() and not Path(m["dst"]).exists():
+            if ok and targets[id(m)].exists() and not Path(m["dst"]).exists():
                 continue
             unresolved.append(m)
         if not ok:
@@ -1129,17 +1138,23 @@ def tx_undo(ctx: Ctx, bid: str) -> dict:
                 failed += 1
                 failures.append(f"{dst}：{exc}")
         if admin_entries:
+            admin_plan = []
             lines = []
+            ts = int(time.time())
             for e in admin_entries:
                 src = Path(e["src"])
-                lines.append("mkdir -p " + _shq(src.parent))
-                lines.append("mv " + _shq(e["dst"]) + " " + _shq(src) + " || exit 1")
+                target = src
+                if src.exists():        # N4：原位置已被占用，不能 mv 覆盖/塞进目录
+                    target = src.with_name(src.name + f".restored-{ts}")
+                admin_plan.append((e, target))
+                lines.append("mkdir -p " + _shq(target.parent))
+                lines.append("mv " + _shq(e["dst"]) + " " + _shq(target) + " || exit 1")
                 if e.get("uid") is not None:
                     lines.append("chown -R %d:%d %s" % (int(e["uid"]), int(e.get("gid", 0)),
-                                                        _shq(src)))
+                                                        _shq(target)))
             ok, err = _run_admin(" && ".join(lines))
-            for e in admin_entries:
-                if ok and Path(e["src"]).exists() and not Path(e["dst"]).exists():
+            for e, target in admin_plan:
+                if ok and target.exists() and not Path(e["dst"]).exists():
                     restored += 1
                 else:
                     failed += 1
@@ -1282,8 +1297,10 @@ def quarantine_batch(ctx: Ctx, entries, kind="manual", label=""):
             raw = e["path"] if isinstance(e, dict) else e
             try:
                 src = Path(raw).expanduser()
+                if src.is_symlink():          # 必须先判链接，resolve 之后就不是链接了
+                    continue
                 src = src.resolve()
-                if src.is_symlink() or not src.exists():
+                if not src.exists():
                     continue
                 rel = str(src).lstrip(os.sep)
                 dst = files_dir / rel
@@ -1882,7 +1899,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.8 · 全部本地运行</div>
+      <div>v2.8.1 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2068,7 +2085,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.8 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.8.1 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -2167,9 +2184,20 @@ let toastTimer;
 function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show");
   clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove("show"), 2600); }
 async function api(path, body){
-  const opt = body===undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
-  const r = await fetch(path, opt);
-  try { return await r.json(); } catch(e){ return {ok:false, error:"bad json"}; }
+  const base = {"X-Cleaner-Token": window.__TOKEN || ""};
+  const opt = body===undefined ? {headers: base}
+    : {method:"POST", headers:Object.assign({}, base, {"Content-Type":"application/json"}), body:JSON.stringify(body)};
+  try{
+    const r = await fetch(path, opt);
+    let j;
+    try { j = await r.json(); } catch(e){ j = {ok:false, error:"bad json"}; }
+    if(!j || typeof j !== "object") j = {ok:false, error:"bad response"};
+    if(!j.ok && r.status >= 400){ try{ toast(j.error || ("请求失败 " + r.status)); }catch(e){} }
+    return j;
+  }catch(e){
+    try{ toast("网络错误：" + e); }catch(_){}
+    return {ok:false, error:String(e)};
+  }
 }
 const KIND = {
   duplicate:"重复文件", big_file:"大文件（旧）", archive:"旧安装包 / 压缩包",
@@ -3099,7 +3127,8 @@ async function loadPermission(){
 $("#btnOpenFda").onclick = async () => { await api("/api/open-settings", {pane: "fda"}); toast("已打开系统设置，把「清理助手」加进完全磁盘访问"); };
 $("#btnSelfUninstall").onclick = async () => {
   if(!await askConfirm("卸载清理助手？\nApp 和后端会一起移到隔离区，之后清空隔离区即可彻底删除。", {danger:true, ok:"确定卸载"})) return;
-  await api("/api/self-uninstall",{});
+  const r = await api("/api/self-uninstall",{});
+  if(!r || !r.ok){ toast((r && r.error) || "卸载失败"); return; }
   document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;color:#9a9184;font-size:14px;line-height:2">
     清理助手已卸载，App 已移到隔离区。<br>这个窗口可以关掉了。Dock 上的图标请右键移除。</div>`;
 };
@@ -3345,14 +3374,14 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def _self_uninstall(self):
-        """把 App bundle 移到隔离区（统一事务层），然后退出。"""
+    def _self_uninstall(self) -> bool:
+        """把 App bundle 移到隔离区（统一事务层）。返回是否真的卸载成功。"""
         try:
             app_bundle = app_bundle_from(Path(__file__).resolve())
             if app_bundle is None:
                 self._json({"ok": False, "error": "当前是命令行运行，没有可卸载的 App；"
                                                   "直接删除 cleaner.py 所在目录即可"})
-                return
+                return False
             bid = _batch_id("self-uninstall")
             bdir = self.ctx.quarantine_dir / bid
             files = bdir / "files"
@@ -3367,16 +3396,18 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.rmtree(bdir, ignore_errors=True)
                 self._json({"ok": False,
                             "error": r.get("error") or "没有权限移动 App，请手动删除"}, 500)
-                return
+                return False
             self.ctx.log(f"self-uninstall: moved {app_bundle} -> {dst}")
             (self.ctx.state_dir / "SELF_UNINSTALLED").write_text(now_str(), encoding="utf-8")
             self._json({"ok": True, "msg": "已卸载，App 已移到隔离区；请关闭窗口"})
+            return True
         except Exception as exc:  # noqa: BLE001
             self.ctx.log(f"self-uninstall failed: {exc}")
             try:
                 self._json({"ok": False, "error": str(exc)}, 500)
             except Exception:  # noqa: BLE001
                 pass
+            return False
 
     def _exit_after_uninstall(self):
         try:
@@ -3449,11 +3480,13 @@ class Handler(BaseHTTPRequestHandler):
                 paths = []
                 for raw in payload.get("paths") or []:
                     pp = Path(str(raw)).expanduser()
+                    if pp.is_symlink():
+                        continue
                     try:
                         pp = pp.resolve()
                     except OSError:
                         pass
-                    if pp.is_file() and not pp.is_symlink() and is_under(pp, [self.ctx.home]):
+                    if pp.is_file() and is_under(pp, [self.ctx.home]):
                         paths.append({"path": str(pp)})
                 if not paths:
                     self._json({"ok": False, "error": "没有可清理的文件"}); return
@@ -3497,8 +3530,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif path == "/api/self-uninstall":
                 import threading
-                self._self_uninstall()          # 同步搬移，内部会发响应；失败则已发 500
-                threading.Thread(target=self._exit_after_uninstall, daemon=True).start()
+                if self._self_uninstall():      # 只有真的搬成功才退出后端
+                    threading.Thread(target=self._exit_after_uninstall, daemon=True).start()
                 return
             elif path == "/api/quit":
                 import threading
@@ -3636,6 +3669,8 @@ def app_description(bid: str, name: str = "") -> dict:
 
 
 _ICON_LOCK = threading.Lock()
+_ICON_LOCKS = {}
+_ICON_LOCKS_GUARD = threading.Lock()
 
 
 def app_icon_png(ctx: Ctx, app_path: str):
@@ -3694,13 +3729,17 @@ def app_icon_png(ctx: Ctx, app_path: str):
             if not pngs:
                 return None
             src = pngs[0]
-        with _ICON_LOCK:
+        if cached.is_file():
+            return cached.read_bytes()
+        with _ICON_LOCKS_GUARD:
+            key_lock = _ICON_LOCKS.setdefault(key, threading.Lock())
+        with key_lock:                       # M16：只锁同一个 App，sips 不再全局串行
             if cached.is_file():
                 return cached.read_bytes()
             tmp_out = cache_dir / (key + ".tmp.png")   # M16：临时文件 + 原子替换
-            r = subprocess.run(["/usr/bin/sips", "-s", "format", "png", "-Z", "128",
-                                str(src), "--out", str(tmp_out)],
-                               capture_output=True, timeout=20)
+            subprocess.run(["/usr/bin/sips", "-s", "format", "png", "-Z", "128",
+                            str(src), "--out", str(tmp_out)],
+                           capture_output=True, timeout=20)
             if tmp_out.is_file() and tmp_out.stat().st_size > 0:
                 try:
                     os.replace(tmp_out, cached)
@@ -4371,7 +4410,7 @@ def _ai_candidate(p: Path, ctx: Ctx, ai_dir: Path, checked: bool = False) -> boo
             return False
         if p.name.startswith(".") or p.name.lower().startswith("readme"):
             return False
-        if str(p).lower().find(".photoslibrary") >= 0 or str(p).lower().find(".photolibrary") >= 0:
+        if any(str(p).lower().find(x) >= 0 for x in _PHOTO_SUFFIXES):
             return False
         if "归档" in str(p):
             return False
@@ -4544,11 +4583,13 @@ def _ai_archive_impl(ctx: Ctx, paths) -> dict:
     moves = []
     for raw in paths or []:
         src = Path(raw).expanduser()
+        if src.is_symlink():
+            continue
         try:
             src = src.resolve()
         except OSError:
             pass
-        if src.is_symlink() or not src.is_file():
+        if not src.is_file():
             continue
         if not is_under(src, [ctx.home]):
             continue
@@ -4636,7 +4677,7 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
             if not os.path.exists(p):
                 continue
             # 照片图库受 TCC 保护：只统计目录本身，不进去读，避免弹相册权限
-            if p.endswith("Pictures"):
+            if p.endswith("Pictures") or p.endswith("Library"):
                 total += _dir_size_no_protected(p)
             else:
                 total += _du_size(p)
@@ -4767,13 +4808,18 @@ def _last_used_ts(path: Path):
         return None
 
 
+_PHOTO_SUFFIXES = (".photoslibrary", ".photolibrary")
+_TCC_PRIVATE_DIRS = {"Mail", "Messages", "AddressBook", "Calendars"}
+
+
 def _dir_size_no_protected(p) -> int:
-    """算目录体积，但跳过 .photoslibrary 等受系统隐私保护的子目录。"""
+    """算目录体积，但跳过照片图库与 Mail/Messages 等受系统隐私保护的子目录。"""
     total = 0
     try:
         for dirpath, dirnames, filenames in os.walk(p):
             dirnames[:] = [d for d in dirnames
-                           if not d.lower().endswith((".photoslibrary", ".photolibrary"))]
+                           if not d.lower().endswith(_PHOTO_SUFFIXES)
+                           and d not in _TCC_PRIVATE_DIRS]
             for fn in filenames:
                 try:
                     total += os.path.getsize(os.path.join(dirpath, fn))
@@ -4786,7 +4832,7 @@ def _dir_size_no_protected(p) -> int:
 
 def _has_photos_library(home: Path) -> bool:
     try:
-        return any(d.lower().endswith((".photoslibrary", ".photolibrary"))
+        return any(d.lower().endswith(_PHOTO_SUFFIXES)
                    for d in os.listdir(home / "Pictures"))
     except OSError:
         return False

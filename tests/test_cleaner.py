@@ -585,6 +585,8 @@ class FinalFixTests(Base):
     def test_app_bundle_from(self):
         self.assertIsNone(m.app_bundle_from(Path("/tmp/some/cleaner.py")))
         fake = self.tmp / "Demo.app/Contents/Resources/cleaner.py"
+        fake.parent.mkdir(parents=True)
+        (fake.parents[1] / "Info.plist").write_text("x")
         got = m.app_bundle_from(fake)
         self.assertIsNotNone(got)
         self.assertEqual(got.name, "Demo.app")
@@ -732,6 +734,131 @@ class TransactionRefactorTests(Base):
         self.assertFalse(errors, errors[:2])
         self.assertEqual(self.ctx.batches(), [])
         self.assertTrue(all(x.exists() for x in files), "并发操作后文件必须全部回位")
+
+
+
+class ReviewN1N5Tests(Base):
+    def test_页面api一定带令牌(self):
+        self.assertIn("X-Cleaner-Token", m.PAGE)
+        self.assertIn("window.__TOKEN", m.PAGE)
+        self.assertIn("卸载失败", m.PAGE, "卸载按钮必须检查 r.ok")
+
+    def test_页面令牌端到端(self):
+        import http.client, threading
+        from http.server import ThreadingHTTPServer
+        m.Handler.ctx = self.ctx
+        m.Handler.token = "tok-e2e"
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), m.Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/")
+            r = c.getresponse(); html = r.read().decode("utf-8"); c.close()
+            self.assertIn('window.__TOKEN = "tok-e2e"', html)
+            self.assertIn("X-Cleaner-Token", html)
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("POST", "/api/apply", body=b"{}",
+                      headers={"Content-Type": "application/json",
+                               "X-Cleaner-Token": "tok-e2e"})
+            r = c.getresponse(); body = r.read().decode("utf-8"); c.close()
+            self.assertEqual(r.status, 200, body)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_自卸载失败不退出(self):
+        calls = {}
+        h = object.__new__(m.Handler)
+        h.ctx = self.ctx
+        h._json = lambda obj, status=200: calls.update({"status": status, "obj": obj})
+        ok = m.Handler._self_uninstall(h)          # 测试进程不在 .app 里 → CLI 模式
+        self.assertFalse(ok)
+        self.assertFalse(calls.get("obj", {}).get("ok", True))
+        self.assertFalse((self.state / "SELF_UNINSTALLED").exists())
+
+    def test_管理员撤销同名冲突保护(self):
+        src = self.home / "Documents" / "Some.app"
+        src.mkdir(parents=True)
+        bdir = self.quarantine / "manual-admin01" / "files"
+        bdir.mkdir(parents=True)
+        dst = bdir / str(src).lstrip("/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        src.mkdir(parents=True)                     # 原位置被重新创建（冲突）
+        (self.quarantine / "manual-admin01" / "manifest.json").write_text(json.dumps({
+            "batch": "manual-admin01", "when": "2026-01-01 00:00:00", "kind": "manual",
+            "entries": [{"src": str(src), "dst": str(dst), "size": 0, "is_dir": True,
+                         "uid": 0, "gid": 0, "admin": True}], "bytes": 0}))
+        rows = self.ctx.batches()
+        rows.append({"batch": "manual-admin01", "kind": "manual", "when": "2026-01-01 00:00:00",
+                     "count": 1, "bytes": 0})
+        self.ctx.save_batches(rows)
+        captured = []
+        orig = m._run_admin
+        m._run_admin = lambda cmd: (captured.append(cmd), (False, "mock"))[1]
+        try:
+            r = m.undo_batch(self.ctx, "manual-admin01")
+        finally:
+            m._run_admin = orig
+        self.assertFalse(r["ok"])
+        self.assertTrue(captured, "应尝试管理员撤销")
+        self.assertIn(".restored-", captured[0], "同名冲突时必须换名，不能覆盖/塞进目录")
+
+    def test_并发整理索引守恒(self):
+        dirs = []
+        for i in range(8):
+            d = self.home / f"Documents/dir{i}"
+            d.mkdir(parents=True)
+            (d / "a.txt").write_text("x")
+            dirs.append(d)
+        errors = []
+        def worker(d):
+            r = m.organize_apply(self.ctx, str(d), "ext")
+            if not r.get("ok"):
+                errors.append(r)
+        ts = [threading.Thread(target=worker, args=(d,)) for d in dirs]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertFalse(errors, errors[:2])
+        self.assertEqual(len(m.organize_batches(self.ctx)), 8, "并发写索引不能丢条目")
+        for row in list(m.organize_batches(self.ctx)):
+            self.assertTrue(m.organize_undo(self.ctx, row["batch"])["ok"])
+
+    def test_符号链接叶子不会被清理(self):
+        outside = self.tmp / "outside-secret.md"
+        outside.write_text("secret")
+        link = self.home / "Downloads" / "link.md"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(outside)
+        r = m.quarantine_batch(self.ctx, [{"path": str(link)}])
+        self.assertEqual(r.get("count", 0), 0)
+        self.assertTrue(outside.exists(), "符号链接目标不能被搬走")
+
+    def test_恶意bundleid不越界(self):
+        app = self.home / "Applications" / "Evil.app"
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents/Info.plist").write_text(
+            '<?xml version="1.0"?><plist version="1.0"><dict>'
+            '<key>CFBundleIdentifier</key><string>../../etc</string>'
+            '<key>CFBundleName</key><string>Evil</string></dict></plist>')
+        d = m.find_app_leftovers(str(app), home=str(self.home))
+        for it in d.get("items", []):
+            p = it["path"]
+            self.assertFalse(p.startswith("/etc"), p)
+            self.assertTrue(p.startswith(str(self.home)) or p.startswith("/Library"), p)
+
+    def test_launchd安装失败会抛错(self):
+        orig_run, orig_plist = m.subprocess.run, m.plist_path
+        m.plist_path = lambda: self.tmp / "test.plist"
+        class R:
+            returncode = 1
+            stderr = "boom"
+            stdout = ""
+        m.subprocess.run = lambda *a, **k: R()
+        try:
+            with self.assertRaises(RuntimeError):
+                m.install_launchd(self.ctx, 3, 30)
+        finally:
+            m.subprocess.run, m.plist_path = orig_run, orig_plist
 
 
 class PurgeTests(Base):
