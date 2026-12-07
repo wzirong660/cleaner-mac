@@ -3802,35 +3802,34 @@ def permission_status(ctx: Ctx) -> dict:
         except OSError:
             return None
 
+    # 只用 TCC.db 判断 FDA：打开文件失败会返回 EPERM，不会触发系统授权弹窗。
+    # 不要探测 ~/Library/Mail、Messages：os.listdir 会弹出 TCC 对话框并阻塞。
     probes = [
         home / "Library/Application Support/com.apple.TCC/TCC.db",
-        home / "Library/Mail",
-        home / "Library/Messages",
     ]
     granted = None
     for p in probes:
         try:
-            if not p.exists():
-                continue
-        except OSError:
-            pass
-        try:
-            if p.is_dir():
-                os.listdir(p)
-            else:
-                with open(p, "rb") as f:
-                    f.read(1)
+            with open(p, "rb") as f:
+                f.read(1)
             granted = True
             break
+        except FileNotFoundError:
+            continue
         except PermissionError:
             granted = False
             break
         except OSError:
-            continue
-    if granted is False:
-        # 没有完全磁盘访问时，不去 scandir 桌面/文稿/下载：否则会触发 TCC 系统弹窗
+            granted = False          # 大多数情况下是 EPERM/未授权
+            break
+    try:
+        is_real_home = home.resolve() == Path.home().resolve()
+    except OSError:
+        is_real_home = False
+    if is_real_home:
+        # 真机上一律不主动 scandir 受保护目录：os.scandir 会触发 TCC 弹窗并阻塞请求
         folders = {"desktop": None, "documents": None, "downloads": None}
-        note = "未开完全磁盘访问时不做文件夹探测（避免反复弹权限窗）"
+        note = "已关闭文件夹主动探测（避免反复弹权限窗）；需要完整扫描请开启完全磁盘访问"
     else:
         folders = {
             "desktop": can_list(home / "Desktop"),
@@ -4660,6 +4659,10 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
         fda_ok = permission_status(ctx).get("fda")
     except Exception:  # noqa: BLE001
         fda_ok = None
+    try:
+        is_real_home = home.resolve() == Path.home().resolve()
+    except OSError:
+        is_real_home = False
     groups = [
         ("应用程序", ["/Applications", str(home / "Applications")]),
         ("文稿", [str(home / "Documents")]),
@@ -4683,7 +4686,8 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
                 total += _du_size(p)
         return total
 
-    if fda_ok is False:
+    limited = (fda_ok is False) or (fda_ok is None and is_real_home)
+    if limited:
         # 没有 FDA 时 du 这些目录会触发 TCC 弹窗，只统计不需要授权的部分
         protected = {"文稿", "下载", "桌面", "图片", "音乐", "影片", "资源库与缓存"}
         groups = [g for g in groups if g[0] not in protected]
@@ -4700,8 +4704,8 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
     cats.sort(key=lambda c: -c["bytes"])
     data = {"ok": True, "total": total, "used": used, "free": free,
             "percent": round(used / total * 100, 1) if total else 0,
-            "photos_skipped": _has_photos_library(home) if fda_ok is not False else False,
-            "limited": fda_ok is False,
+            "photos_skipped": _has_photos_library(home) if not limited else False,
+            "limited": limited,
             "categories": cats, "generated": now_str()}
     with _STORAGE_LOCK:
         _STORAGE_CACHE["at"] = time.time()
