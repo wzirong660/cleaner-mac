@@ -1,5 +1,40 @@
 # Changelog
 
+## v2.8.2 — 2026-12-07
+
+- **N6（High）**：`purge()` 索引回写改为锁内增量删除，修复「扫描+清理并发时批次索引成批丢失」
+- N8：`_tx_migrate` 改为先写新索引、后搬旧文件，迁移中途崩溃不再丢批次；失败写日志
+- N9：`cleanup_root` 在 `_tx_norm_row` 中钳制到隔离区，`purge()` 只删隔离区内目录
+- N7：整理目录改为白名单（家目录/扫描根内），空路径直接拒绝；修正 SECURITY.md 不实描述
+- N10：预览不再创建目录（mkdir 移到执行阶段）
+- N11：批次号首字符不能是点（`.`/`..` 被拒）
+- N12：撤销时校验 manifest 的 dst 在隔离区、src 在家目录内
+- 测试：71 → 79（purge 并发守恒、迁移失败保留、清理越界、整理白名单、预览无副作用、点号批次号、manifest 越界、自卸载不启动退出线程）
+
+## v2.8.1 — 2026-12-07
+
+- **N1（Critical）：修复网页 UI 全部 POST 被 403** —— v2.7 加令牌校验时页面 `api()` 没有发送
+  `X-Cleaner-Token`，清理/整理/卸载/退出等所有按钮实际都不可用；现已发送并补端到端测试
+- N2：`_self_uninstall` 返回是否成功，失败（CLI 模式/无权限/异常）不再关闭后端
+- N3：`api()` 统一提示 HTTP 错误；卸载按钮检查 `r.ok`，失败不再假装成功
+- N4：管理员撤销/回滚遇到同名冲突改用 `.restored-<ts>`，避免覆盖或塞进目录
+- N5：`app_bundle_from` 要求 `Contents/Info.plist` 存在，避免把 `.app` 结尾的普通目录当 App
+- 修复：符号链接叶子必须先判链接再 `resolve`，否则可能搬走链接指向的目标文件
+- M12：`prune_names` 补 venv 名；含 `pyvenv.cfg` 的目录整体跳过
+- M13：删掉 AI 文档的 `sensitive=False` 硬编码
+- M16：图标 `sips` 改为 per-App 锁，不再全局串行
+- M17：照片库后缀抽成常量；`Mail/Messages/AddressBook/Calendars` 纳入体积统计排除
+- 测试：63 → 71
+
+## v2.8 — 2026-12-07
+
+- P0 统一事务层：隔离区 / 整理 / AI 归档 / 自卸载合并到一个 Batch 模型与单一索引，
+  统一 commit / undo / purge / recover / migrate，旧索引与旧批次自动迁移且仍可撤销
+- P1 状态治理：原子写 + fsync、state schema 版本与迁移、事务/状态共用一把可重入锁
+- P2 扫描优化：AI 扫描改为目录级剪枝，减少 per-file realpath
+- 权限提示修复：未授予完全磁盘访问时，权限/存储检测不再主动触发 TCC 弹窗
+- 测试：59 → 63
+
 ## v2.7.1 — 2026-12-07
 
 - 修复复检补充：H1（CLI 模式拒绝卸载、只搬 .app、没搬动时报错、SELF_UNINSTALLED 哨兵）、

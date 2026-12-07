@@ -189,7 +189,7 @@ class Ctx:
 
     def __init__(self, args):
         self.args = args
-        self._lock = threading.RLock()
+        self._lock = _STATE_LOCK      # P1：状态与事务共用同一把可重入锁
         self.config_path = (Path(args.config).expanduser() if getattr(args, "config", None)
                             else CONFIG_PATH)
         self.config_broken = False
@@ -780,7 +780,7 @@ def _shq(p) -> str:
     return shlex.quote(str(p))
 
 
-_BATCH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_BATCH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 _STATE_LOCK = threading.RLock()
 _QUARANTINE_LOCK = _STATE_LOCK      # 兼容旧名：事务与状态共用一把可重入锁
 _SERVER_TOKEN = None
@@ -876,8 +876,12 @@ def _tx_norm_row(ctx: Ctx, row) -> dict:
     out["kind"] = kind
     if not out.get("manifest"):
         out["manifest"] = str(_tx_manifest_for(ctx, kind, bid))
-    if not row.get("cleanup_root"):
-        out["cleanup_root"] = str(_tx_cleanup_for(ctx, kind, bid))
+    cr = row.get("cleanup_root")
+    if not cr:
+        cr = _tx_cleanup_for(ctx, kind, bid)
+    elif kind in _TX_QUARANTINE_KINDS and not _under_dir(cr, ctx.quarantine_dir):
+        cr = _tx_cleanup_for(ctx, kind, bid)   # 越界一律退回默认，下游自动安全
+    out["cleanup_root"] = str(cr) if str(cr) not in ("", ".") else ""
     return out
 
 
@@ -939,6 +943,7 @@ def _tx_migrate(ctx: Ctx) -> None:
             rows = _tx_rows(ctx)
             seen = {r["id"] for r in rows}
             legacy_dir = ctx.state_dir / "legacy"
+            moved_sides = []
             for fname, kind in (("organize_batches.json", "organize"),
                                 ("ai_batches.json", "ai-archive")):
                 side = ctx.state_dir / fname
@@ -953,22 +958,25 @@ def _tx_migrate(ctx: Ctx) -> None:
                                      "count": r.get("count", 0), "bytes": r.get("bytes", 0),
                                      "dir": r.get("dir", "")})
                         seen.add(bid)
-                    try:
-                        legacy_dir.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(side), str(legacy_dir / (fname + ".migrated")))
-                    except OSError:
-                        pass
+                    moved_sides.append((fname, side))
             if isinstance(raw, list):
                 try:
                     shutil.copyfile(ctx.batches_file, ctx.state_dir / "batches.legacy.json")
                 except OSError:
                     pass
+            # N8：先写新索引，再搬旧文件；中途崩溃时旧文件还在，重跑可幂等补齐
             _tx_save_rows(ctx, rows)
+            for fname, side in moved_sides:
+                try:
+                    legacy_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(side), str(legacy_dir / (fname + ".migrated")))
+                except OSError:
+                    pass
             schema_file = ctx.state_dir / "schema.json"
             _save_json(schema_file, {"schema": _TX_SCHEMA, "app": "cleaner",
                                      "migrated": now_str()})
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            ctx.log(f"tx migrate failed: {exc}")
 
 
 def tx_commit(ctx: Ctx, kind: str, bid: str, moves, manifest_path, *, label: str = "",
@@ -1118,11 +1126,21 @@ def tx_undo(ctx: Ctx, bid: str) -> dict:
         failures = []
         admin_entries = []
         parents = set()
+        kind = row.get("kind") or "manual"
         for e in manifest.get("entries") or []:
             if "error" in e and not e.get("still_quarantined"):
                 continue
             src, dst = Path(e.get("src", "")), Path(e.get("dst", ""))
             if not dst.exists():
+                continue
+            if kind in ("organize", "ai-archive"):
+                if not (is_under(dst, [ctx.home]) and is_under(src, [ctx.home])):
+                    failed += 1
+                    failures.append(f"{dst}：不在家目录内，已跳过")
+                    continue
+            elif not _under_dir(dst, ctx.quarantine_dir):
+                failed += 1
+                failures.append(f"{dst}：不在本批次隔离区内，已跳过")
                 continue
             if e.get("admin"):
                 admin_entries.append(e)
@@ -1445,41 +1463,57 @@ def empty_quarantine(ctx: Ctx):
                 total += r.get("bytes", 0)
             else:
                 errors.append(r.get("error"))
+        indexed = {r["id"] for r in _tx_rows(ctx)}
+        orphans = 0
+        orphan_bytes = 0
         try:
             for d in ctx.quarantine_dir.iterdir():
                 if d.is_dir():
+                    if d.name not in indexed:
+                        orphans += 1
+                        try:
+                            orphan_bytes += sum(os.path.getsize(os.path.join(dp, fn))
+                                                for dp, _, fns in os.walk(d) for fn in fns)
+                        except OSError:
+                            pass
                     shutil.rmtree(d, ignore_errors=True)
         except OSError:
             pass
-        ctx.log(f"empty quarantine: {removed} batches, {human(total)}")
-        return {"ok": True, "removed": removed, "bytes": total, "errors": errors}
+        ctx.log(f"empty quarantine: {removed} batches, orphans={orphans}, {human(total)}")
+        return {"ok": True, "removed": removed, "bytes": total, "errors": errors,
+                "orphans": orphans, "orphan_bytes": orphan_bytes}
 
 
 def purge(ctx: Ctx, days=None):
     keep_days = int(days if days is not None else ctx.config["quarantine"]["keep_days"])
     cutoff = time.time() - keep_days * 86400
-    batches = ctx.batches()
+    removed_ids = set()
     removed = 0
     removed_bytes = 0
-    keep = []
-    for b in batches:
+    for b in ctx.batches():
         if (b.get("kind") or "manual") not in _TX_QUARANTINE_KINDS:
-            keep.append(b)          # 整理 / AI 归档批次不属于隔离区，不能被 30 天清理
-            continue
-        bdir = Path(b.get("cleanup_root") or (ctx.quarantine_dir / b["id"]))
+            continue                # 整理 / AI 归档批次不属于隔离区，不能被 30 天清理
+        bid = b["id"]
+        bdir = Path(b.get("cleanup_root") or (ctx.quarantine_dir / bid))
+        if not _under_dir(bdir, ctx.quarantine_dir):
+            continue                # N9：只动隔离区内的目录
         try:
             if not bdir.exists():
+                removed_ids.add(bid)        # 目录已被手工删掉：清理索引即可
                 continue
             if bdir.stat().st_mtime > cutoff:
-                keep.append(b)
                 continue
             removed_bytes += sum(os.path.getsize(os.path.join(dp, fn))
                                  for dp, _, fns in os.walk(bdir) for fn in fns)
             shutil.rmtree(bdir, ignore_errors=True)
+            removed_ids.add(bid)
             removed += 1
         except OSError:
-            keep.append(b)
-    ctx.save_batches(keep)
+            pass
+    if removed_ids:
+        # N6：锁内重新读索引，只删「我确实清理掉的 id」，不整表回写旧快照
+        with _STATE_LOCK:
+            _tx_save_rows(ctx, [r for r in _tx_rows(ctx) if r["id"] not in removed_ids])
     ctx.log(f"purge: removed={removed} bytes={human(removed_bytes)}")
     return {"ok": True, "removed": removed, "bytes": removed_bytes, "keep_days": keep_days}
 
@@ -1899,7 +1933,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.8.1 · 全部本地运行</div>
+      <div>v2.8.2 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2085,7 +2119,7 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.8.1 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.8.2 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -3409,6 +3443,14 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return False
 
+    def _start_exit_if_uninstalled(self) -> bool:
+        """只有真正卸载成功才启动退出线程；返回是否启动了退出。"""
+        import threading
+        if self._self_uninstall():
+            threading.Thread(target=self._exit_after_uninstall, daemon=True).start()
+            return True
+        return False
+
     def _exit_after_uninstall(self):
         try:
             time.sleep(0.6)
@@ -3529,9 +3571,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False, "error": str(exc)}, 500)
                 return
             elif path == "/api/self-uninstall":
-                import threading
-                if self._self_uninstall():      # 只有真的搬成功才退出后端
-                    threading.Thread(target=self._exit_after_uninstall, daemon=True).start()
+                self._start_exit_if_uninstalled()
                 return
             elif path == "/api/quit":
                 import threading
@@ -4112,6 +4152,10 @@ def _organize_guard(base: Path, ctx: Ctx):
         raise RuntimeError("文件夹不存在")
     if base == ctx.home or str(base) == "/":
         raise RuntimeError("请选择一个具体文件夹（不能是家目录或磁盘根目录）")
+    # N7：白名单——必须落在扫描范围内（家目录或 roots）
+    allowed = [ctx.home] + list(ctx.roots or [])
+    if not is_under(base, allowed):
+        raise RuntimeError("只能整理扫描范围内的目录：%s" % base)
     if is_under(base, [ctx.quarantine_dir]):
         raise RuntimeError("不能在隔离区里整理")
     if is_under(base, ctx.sensitive):
@@ -4127,8 +4171,14 @@ def _organize_guard(base: Path, ctx: Ctx):
 
 def organize_plan(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
     """生成整理计划：只处理该文件夹顶层文件，不递归、不碰隐藏/符号链接。"""
-    base = Path(os.path.expanduser(str(dir_path))).resolve()
-    _organize_guard(base, ctx)
+    raw = str(dir_path or "").strip()
+    if not raw:
+        return {"ok": False, "error": "请先选择一个具体文件夹"}
+    base = Path(os.path.expanduser(raw)).resolve()
+    try:
+        _organize_guard(base, ctx)
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc)}
     rule = rule if rule in ("ext", "date", "smart") else "ext"
     moves, skipped = [], []
     groups = {}
@@ -4150,8 +4200,6 @@ def organize_plan(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
             if key in used:
                 continue
             dst_parent = target_dir
-            if not dst_parent.exists():
-                dst_parent.mkdir(parents=True, exist_ok=True)
             if dst.exists():
                 stem, suf = p.stem, p.suffix
                 i = 1

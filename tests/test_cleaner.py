@@ -457,8 +457,7 @@ class SecurityTests(Base):
     def test_整理黑名单(self):
         lib = self.home / "Library" / "Preferences"
         lib.mkdir(parents=True)
-        with self.assertRaises(RuntimeError):
-            m.organize_plan(self.ctx, str(lib), "ext")
+        self.assertFalse(m.organize_plan(self.ctx, str(lib), "ext").get("ok"))
 
     def test_HTTP层拒绝跨站与缺token(self):
         import http.client, threading
@@ -590,6 +589,10 @@ class FinalFixTests(Base):
         got = m.app_bundle_from(fake)
         self.assertIsNotNone(got)
         self.assertEqual(got.name, "Demo.app")
+        # N5：同名但缺 Contents/Info.plist 的目录不能被当成 App
+        fake2 = self.tmp / "Fake.app/Contents/Resources/cleaner.py"
+        fake2.parent.mkdir(parents=True)
+        self.assertIsNone(m.app_bundle_from(fake2))
 
     def test_notify转义(self):
         calls = []
@@ -739,8 +742,12 @@ class TransactionRefactorTests(Base):
 
 class ReviewN1N5Tests(Base):
     def test_页面api一定带令牌(self):
-        self.assertIn("X-Cleaner-Token", m.PAGE)
-        self.assertIn("window.__TOKEN", m.PAGE)
+        import re
+        src = re.search(r"async function api\(path, body\)\{(.*?)\n\}", m.PAGE, re.S)
+        self.assertIsNotNone(src, "找不到 api()")
+        body = src.group(1)
+        self.assertRegex(body, r'"X-Cleaner-Token"\s*:\s*window\.__TOKEN')
+        self.assertIn("fetch(", body)
         self.assertIn("卸载失败", m.PAGE, "卸载按钮必须检查 r.ok")
 
     def test_页面令牌端到端(self):
@@ -861,6 +868,142 @@ class ReviewN1N5Tests(Base):
             m.subprocess.run, m.plist_path = orig_run, orig_plist
 
 
+
+class ReviewV282Tests(Base):
+    def _expire(self, bdirs):
+        old = time.time() - 40 * 86400
+        for d in bdirs:
+            os.utime(d, (old, old))
+
+    def test_purge与提交并发时索引守恒(self):
+        expired = []
+        for i in range(6):
+            f = self.home / "Downloads" / f"exp{i}.txt"
+            touch(f, 10)
+            r = m.quarantine_batch(self.ctx, [{"path": str(f)}])
+            expired.append(r["batch"])
+        self._expire([self.quarantine / b for b in expired])
+        errors = []
+        def purge_worker():
+            try:
+                m.purge(self.ctx)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        def commit_worker():
+            for i in range(6):
+                f = self.home / "Downloads" / f"new{i}.txt"
+                touch(f, 10)
+                r = m.quarantine_batch(self.ctx, [{"path": str(f)}])
+                if not r.get("batch"):
+                    errors.append(r)
+        t1 = threading.Thread(target=purge_worker)
+        t2 = threading.Thread(target=commit_worker)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        self.assertFalse(errors, errors[:2])
+        indexed = {r["id"] for r in self.ctx.batches()}
+        dirs = {d.name for d in self.quarantine.iterdir() if d.is_dir()}
+        self.assertEqual(dirs, indexed, "隔离区目录与索引必须一一对应（不允许孤儿）")
+        for r in list(self.ctx.batches()):
+            self.assertTrue(m.undo_batch(self.ctx, r["id"])["ok"], r["id"])
+
+    def test_迁移中途失败不丢旧索引(self):
+        bid = "organize-crash-20260101-000000"
+        (self.state / "organize").mkdir(parents=True, exist_ok=True)
+        (self.state / "organize" / f"{bid}.json").write_text(json.dumps(
+            {"batch": bid, "when": "2026-01-01 00:00:00", "kind": "organize",
+             "entries": [], "bytes": 0}))
+        (self.state / "organize_batches.json").write_text(json.dumps(
+            [{"batch": bid, "when": "2026-01-01 00:00:00", "kind": "organize",
+              "count": 0, "bytes": 0}]))
+        orig = m._tx_save_rows
+        def boom(ctx, rows):
+            raise OSError("disk full")
+        m._tx_save_rows = boom
+        try:
+            m._tx_migrate(self.ctx)
+        finally:
+            m._tx_save_rows = orig
+        self.assertTrue((self.state / "organize_batches.json").exists(), "失败时旧索引必须原地保留")
+        m._tx_migrate(self.ctx)          # 重试
+        self.assertIn(bid, [r["id"] for r in self.ctx.batches()])
+
+    def test_purge不碰隔离区外的目录(self):
+        victim = self.home / "重要资料"
+        victim.mkdir()
+        (victim / "合同.pdf").write_text("x")
+        old = time.time() - 40 * 86400
+        os.utime(victim, (old, old))
+        rows = self.ctx.batches()
+        rows.append({"id": "manual-evil01", "kind": "manual", "when": "2026-01-01 00:00:00",
+                     "count": 1, "bytes": 1, "cleanup_root": str(victim)})
+        self.ctx.save_batches(rows)
+        m.purge(self.ctx)
+        self.assertTrue((victim / "合同.pdf").exists(), "隔离区外的目录不能被 30 天清理")
+        self.assertNotIn("manual-evil01", [r["id"] for r in self.ctx.batches()])
+
+    def test_整理拒绝空目录与范围外路径(self):
+        self.assertFalse(m.organize_apply(self.ctx, "", "smart").get("ok"))
+        self.assertFalse(m.organize_plan(self.ctx, "/tmp", "ext").get("ok"))
+        self.assertFalse(m.organize_plan(self.ctx, "/Users/Shared", "ext").get("ok"))
+        d = self.home / "合法目录"
+        d.mkdir()
+        (d / "a.txt").write_text("x")
+        self.assertTrue(m.organize_plan(self.ctx, str(d), "ext").get("ok"))
+
+    def test_预览不会创建目录(self):
+        d = self.home / "预览目录"
+        d.mkdir()
+        (d / "a.png").write_text("x")
+        (d / "b.pdf").write_text("x")
+        plan = m.organize_plan(self.ctx, str(d), "ext")
+        self.assertTrue(plan["ok"])
+        self.assertEqual(sorted(x.name for x in d.iterdir()), ["a.png", "b.pdf"])
+
+    def test_点号批次号被拒(self):
+        for bad in (".", "..", "..."):
+            r = m.tx_undo(self.ctx, bad)
+            self.assertFalse(r.get("ok"), bad)
+
+    def test_manifest条目越界不撤销(self):
+        outside = self.home / "外部目标.txt"
+        outside.write_text("keep")
+        home_file = self.home / "Downloads" / "victim.txt"
+        touch(home_file, 10)
+        bid = "manual-planted1"
+        mf = self.quarantine / bid / "manifest.json"
+        mf.parent.mkdir(parents=True)
+        mf.write_text(json.dumps({"batch": bid, "kind": "manual",
+                                  "entries": [{"src": str(home_file), "dst": str(outside),
+                                               "size": 4, "is_dir": False}]}))
+        rows = self.ctx.batches()
+        rows.append({"id": bid, "kind": "manual", "when": "2026-01-01 00:00:00",
+                     "count": 1, "bytes": 4})
+        self.ctx.save_batches(rows)
+        r = m.tx_undo(self.ctx, bid)
+        self.assertFalse(r.get("ok"), r)
+        self.assertTrue(outside.exists(), "隔离区外的文件不能被撤销逻辑搬走")
+
+    def test_自卸载失败不启动退出线程(self):
+        h = object.__new__(m.Handler)
+        h.ctx = self.ctx
+        h._json = lambda obj, status=200: None
+        h._self_uninstall = lambda: False
+        started = []
+        orig_thread = m.threading.Thread
+        class FakeThread:
+            def __init__(self, *a, **k):
+                started.append(True)
+            def start(self):
+                started.append(True)
+        m.threading.Thread = FakeThread
+        try:
+            ok = m.Handler._start_exit_if_uninstalled(h)
+        finally:
+            m.threading.Thread = orig_thread
+        self.assertFalse(ok)
+        self.assertFalse(started, "卸载失败时不能启动退出线程")
+
+
 class PurgeTests(Base):
     def _make_batch(self, bid):
         bdir = self.quarantine / bid / "files"
@@ -918,7 +1061,7 @@ class PermissionTests(Base):
 
 class OrganizeTests(Base):
     def _folder(self):
-        d = self.tmp / "下载"
+        d = self.home / "下载"
         d.mkdir()
         for name in ("a.png", "b.jpg", "c.md", "d.zip", "e.unknownext"):
             (d / name).write_bytes(b"x")
@@ -950,7 +1093,7 @@ class OrganizeTests(Base):
         self.assertFalse((d / "图片").exists(), "撤销后应清掉空文件夹")
 
     def test_按日期(self):
-        d = self.tmp / "日期测试"; d.mkdir()
+        d = self.home / "日期测试"; d.mkdir()
         f = d / "old.pdf"; f.write_text("x")
         os.utime(f, (time.time() - 90 * 86400,) * 2)
         plan = m.organize_plan(self.ctx, str(d), "date")
@@ -958,8 +1101,7 @@ class OrganizeTests(Base):
         self.assertRegex(plan["moves"][0]["folder"], r"^\d{4}-\d{2}$")
 
     def test_不允许整理家目录(self):
-        with self.assertRaises(RuntimeError):
-            m.organize_plan(self.ctx, str(self.home), "ext")
+        self.assertFalse(m.organize_plan(self.ctx, str(self.home), "ext").get("ok"))
 
 
 class SmartOrganizeTests(Base):
@@ -977,7 +1119,7 @@ class SmartOrganizeTests(Base):
             self.assertEqual(m._smart_category(name), want, name)
 
     def test_一键整理smart(self):
-        d = self.tmp / "一键整理"; d.mkdir()
+        d = self.home / "一键整理"; d.mkdir()
         (d / "Screen Shot 1.png").write_text("x")
         (d / "迁移清单.pdf").write_text("x")
         (d / "安装包.dmg").write_text("x")
