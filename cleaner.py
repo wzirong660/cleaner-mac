@@ -9,7 +9,7 @@
 安全模型（重要）：
   1. 永远不硬删除：所有清理都是"移动到隔离区"（~/清理隔离区/），
      带 manifest，可以一键撤销；隔离满 N 天（默认 30）才真正删除。
-  2. 敏感目录（私密资料、项目源码、密钥等，见 config.json）里的东西
+  2. 敏感目录（private、项目、项目源码、密钥等，见 config.json）里的东西
      *永远不会* 被自动清理，只会以"敏感"标记进入待确认队列，默认不勾选。
   3. 只扫描配置里 roots 指定的目录；跳过 Library/iCloud/.git/node_modules/
      conda 等系统区域；不跟随符号链接。
@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import fnmatch
+import contextlib
 import hashlib
 import plistlib
 import json
@@ -40,6 +40,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -47,10 +48,15 @@ import unicodedata
 import secrets
 from functools import lru_cache
 import webbrowser
-from datetime import datetime, timedelta
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - only non-macOS
+    fcntl = None
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
@@ -140,7 +146,6 @@ DEFAULT_CONFIG = {
     ],
     "sensitive_prefixes": [
         "~/Documents/项目",
-        "~/Documents/私密",
         "~/私人",
     ],
     "never_suffix": [".db", ".sqlite", ".db-wal", ".db-shm", ".pem", ".key",
@@ -255,32 +260,40 @@ class Ctx:
             return default
 
     def _write_json(self, p: Path, obj):
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=1)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, p)
+        # 唯一临时名：同目录多进程/多线程同时写不会互相踩 .tmp
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
     def pending(self):
         return self._read_json(self.pending_file, {"generated": None, "items": [], "auto": None})
 
     def save_pending(self, obj):
-        with self._lock:
+        with self._lock, _state_file_lock(self):
             self._write_json(self.pending_file, obj)
 
     def batches(self):
         return _tx_rows(self)
 
     def save_batches(self, obj):
-        with self._lock:
+        with self._lock, _state_file_lock(self):
             _tx_save_rows(self, obj)
 
     def ignores(self):
         return self._read_json(self.ignore_file, [])
 
     def save_ignores(self, obj):
-        with self._lock:
+        with self._lock, _state_file_lock(self):
             self._write_json(self.ignore_file, obj)
 
     def log(self, msg: str):
@@ -307,15 +320,22 @@ def _load_json(path: Path, default):
 
 
 def _save_json(path: Path, obj):
-    """原子写：tmp + fsync + replace（P1）。"""
+    """原子写：唯一临时名 + fsync + replace。"""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
+                                   dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     except Exception:  # noqa: BLE001
         pass
 
@@ -447,22 +467,25 @@ def sha256_file(p: str, limit: int) -> str:
     return h.hexdigest()
 
 
+def _item_id(path) -> str:
+    """稳定 id：同一路径在重扫后仍是同一个 id，避免旧勾选误删别的文件。"""
+    return "p" + hashlib.sha256(_norm_one(str(path)).encode("utf-8")).hexdigest()[:16]
+
+
 def scan(ctx: Ctx, dry_run: bool = False):
     th = ctx.th
     ignores = {(i["path"], i["size"], round(i["mtime"], 0)) for i in ctx.ignores()}
     files, dirs, empty = _walk(ctx)
     t0 = time.time()
+    scan_id = uuid.uuid4().hex[:12]
 
     items = []          # 待确认
     auto_items = []     # 自动隔离
-    idx = 0
 
     def add(kind, path, size, mtime, reason, action="quarantine", sensitive=None, extra=None):
-        nonlocal idx
-        idx += 1
         if (str(path), size, round(mtime, 0)) in ignores:
             return
-        it = {"id": f"i{idx:04d}", "kind": kind, "path": str(path), "size": size,
+        it = {"id": _item_id(path), "kind": kind, "path": str(path), "size": size,
               "mtime": mtime, "age_days": round(age_days(mtime), 1),
               "reason": reason, "action": action,
               "sensitive": is_sensitive(ctx, path) if sensitive is None else sensitive}
@@ -508,7 +531,9 @@ def scan(ctx: Ctx, dry_run: bool = False):
     hash_cache = _load_json(hash_cache_path, {})
     new_hash_cache = {}
     dup_min = th["dup_min_kb"] * 1024
-    cand = [f for f in files if f["size"] >= dup_min and not is_sensitive(ctx, f["path"])]
+    cand = [f for f in files if f["size"] >= dup_min
+            and not is_sensitive(ctx, f["path"])
+            and not suf_never(ctx, Path(f["path"]))]
     by_size = {}
     for f in cand:
         by_size.setdefault(f["size"], []).append(f)
@@ -718,7 +743,10 @@ def scan(ctx: Ctx, dry_run: bool = False):
                 add("safe", Path(it["path"]), it.get("size", 0), it.get("mtime", 0),
                     it.get("reason", "安全项"), extra={"dir": bool(it.get("dir"))})
 
+    # 扫描期间被 apply/用户移走的文件不应再出现在待确认里（防“复活”）
+    items = [it for it in items if Path(it["path"]).exists()]
     pending = {"generated": now_str(),
+               "scan_id": scan_id,
                "scan_seconds": round(time.time() - t0, 1),
                "files_scanned": len(files),
                "auto": auto_batch,
@@ -801,6 +829,37 @@ _BATCH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 _STATE_LOCK = threading.RLock()
 _QUARANTINE_LOCK = _STATE_LOCK      # 兼容旧名：事务与状态共用一把可重入锁
 _SERVER_TOKEN = None
+_FILE_LOCK_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _state_file_lock(ctx: Ctx):
+    """跨进程状态锁（flock），同线程可重入；用于 batches/purge/undo。"""
+    depth = getattr(_FILE_LOCK_LOCAL, "depth", 0)
+    if depth:
+        _FILE_LOCK_LOCAL.depth = depth + 1
+        try:
+            yield
+        finally:
+            _FILE_LOCK_LOCAL.depth -= 1
+        return
+    ctx.state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = ctx.state_dir / ".state.lock"
+    f = open(lock_path, "a+b")
+    try:
+        if fcntl is not None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        _FILE_LOCK_LOCAL.depth = 1
+        _FILE_LOCK_LOCAL.file = f
+        yield
+    finally:
+        _FILE_LOCK_LOCAL.depth = 0
+        _FILE_LOCK_LOCAL.file = None
+        try:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        finally:
+            f.close()
 
 
 def _batch_id(kind: str) -> str:
@@ -930,14 +989,14 @@ def _tx_save_rows(ctx: Ctx, rows) -> None:
 
 
 def _tx_add(ctx: Ctx, row) -> None:
-    with ctx._lock:
+    with ctx._lock, _state_file_lock(ctx):
         rows = [r for r in _tx_rows(ctx) if r["id"] != row.get("id")]
         rows.append(_tx_norm_row(ctx, row))
         _tx_save_rows(ctx, rows)
 
 
 def _tx_drop(ctx: Ctx, bid: str) -> None:
-    with ctx._lock:
+    with ctx._lock, _state_file_lock(ctx):
         _tx_save_rows(ctx, [r for r in _tx_rows(ctx) if r["id"] != bid])
 
 
@@ -1127,7 +1186,7 @@ def tx_commit(ctx: Ctx, kind: str, bid: str, moves, manifest_path, *, label: str
 
 
 def tx_undo(ctx: Ctx, bid: str) -> dict:
-    with _QUARANTINE_LOCK:
+    with _QUARANTINE_LOCK, _state_file_lock(ctx):
         if not _batch_id_ok(bid):
             return {"ok": False, "error": "非法批次号"}
         row = _tx_find(ctx, bid)
@@ -1255,7 +1314,7 @@ def tx_undo(ctx: Ctx, bid: str) -> dict:
 
 
 def tx_purge(ctx: Ctx, bid: str) -> dict:
-    with _QUARANTINE_LOCK:
+    with _QUARANTINE_LOCK, _state_file_lock(ctx):
         if not _batch_id_ok(bid):
             return {"ok": False, "error": "非法批次号"}
         row = _tx_find(ctx, bid)
@@ -1279,7 +1338,7 @@ def tx_purge(ctx: Ctx, bid: str) -> dict:
 
 def tx_discard(ctx: Ctx, bid: str) -> dict:
     """丢弃 organize / ai-archive 批次记录（文件保持现状，不再可撤销）。"""
-    with _QUARANTINE_LOCK:
+    with _QUARANTINE_LOCK, _state_file_lock(ctx):
         if not _batch_id_ok(bid):
             return {"ok": False, "error": "非法批次号"}
         row = _tx_find(ctx, bid)
@@ -1432,6 +1491,15 @@ def organize_files(ctx: Ctx, items):
                 sub = k
                 break
         dst_dir = dl / "归档" / month / sub
+        try:
+            dl_rp = Path(os.path.realpath(str(dl)))
+            dst_rp = Path(os.path.realpath(str(dst_dir)))
+            if dst_dir.is_symlink() or (dst_rp != dl_rp
+                                        and not str(dst_rp).startswith(str(dl_rp) + os.sep)):
+                ctx.log(f"organize skipped symlink target {dst_dir}")
+                continue
+        except OSError:
+            continue
         dst_dir.mkdir(parents=True, exist_ok=True)
         dst = dst_dir / src.name
         if dst.exists():
@@ -1444,40 +1512,70 @@ def organize_files(ctx: Ctx, items):
     return moved
 
 
-def apply_items(ctx: Ctx, ids, action="quarantine"):
+def apply_items(ctx: Ctx, ids, action="quarantine", scan_id=None):
+    """按 pending id 应用；scan_id 用于拒绝过期的旧选择。"""
+    if not isinstance(ids, (list, tuple)):
+        return {"ok": False, "error": "ids 必须是数组"}
     pending = ctx.pending()
-    items = {it["id"]: it for it in pending.get("items", [])}
+    if scan_id and pending.get("scan_id") and str(scan_id) != str(pending.get("scan_id")):
+        return {"ok": False, "stale": True,
+                "error": "扫描结果已更新，请刷新页面后重新选择"}
+    if scan_running():
+        return {"ok": False, "scanning": True,
+                "error": "正在扫描，请等扫描完成再操作"}
+    items = {it["id"]: it for it in pending.get("items", []) if isinstance(it, dict)}
     chosen = [items[i] for i in ids if i in items]
     if not chosen:
         return {"ok": False, "error": "没有选中任何条目"}
     if action == "quarantine":
-        chosen = [it for it in chosen if it["action"] == "quarantine"]
+        chosen = [it for it in chosen if it.get("action") == "quarantine"]
+        if not chosen:
+            return {"ok": False, "error": "没有可隔离的条目"}
         batch = quarantine_batch(ctx, chosen, kind="manual", label="网页确认清理")
         if batch.get("error"):
             return {"ok": False, "error": batch["error"]}
+        moved = int(batch.get("count", 0) or 0)
         chosen_ids = {c["id"] for c in chosen}
         with ctx._lock:
             latest = ctx.pending()
-            latest["items"] = [it for it in latest.get("items", [])
-                               if it["id"] not in chosen_ids]
+            def keep(it):
+                if it.get("id") not in chosen_ids:
+                    return True
+                # 移动失败/文件已不在的条目：存在就留给人重试，不存在就清掉
+                try:
+                    return Path(it.get("path", "")).exists()
+                except OSError:
+                    return False
+            latest["items"] = [it for it in latest.get("items", []) if keep(it)]
             ctx.save_pending(latest)
-        return {"ok": True, "batch": batch["batch"], "count": len(chosen),
-                "bytes": batch["bytes"]}
+        return {"ok": True, "batch": batch["batch"], "count": moved,
+                "bytes": batch.get("bytes", 0)}
     if action == "organize":
-        chosen = [it for it in chosen if it["action"] == "organize"]
+        chosen = [it for it in chosen if it.get("action") == "organize"]
+        if not chosen:
+            return {"ok": False, "error": "没有可整理的条目"}
         moved = organize_files(ctx, chosen)
+        if not moved:
+            return {"ok": False, "error": "没有文件被移动（可能已不存在或目标不可写）"}
+        moved_src = {os.path.realpath(str(m.get("src", ""))) for m in moved}
         chosen_ids = {c["id"] for c in chosen}
-        with ctx._lock:
-            latest = ctx.pending()
-            latest["items"] = [it for it in latest.get("items", [])
-                               if it["id"] not in chosen_ids]
-            ctx.save_pending(latest)
         total = 0
         for m in moved:
             try:
                 total += os.path.getsize(m["dst"])
             except OSError:
                 pass
+        with ctx._lock:
+            latest = ctx.pending()
+            def keep_org(it):
+                if it.get("id") not in chosen_ids:
+                    return True
+                try:
+                    return os.path.realpath(str(it.get("path", ""))) not in moved_src
+                except OSError:
+                    return True
+            latest["items"] = [it for it in latest.get("items", []) if keep_org(it)]
+            ctx.save_pending(latest)
         return {"ok": True, "count": len(moved), "bytes": total}
     if action == "keep":
         with ctx._lock:
@@ -1518,7 +1616,7 @@ def purge_batch(ctx: Ctx, batch_id: str):
 
 def empty_quarantine(ctx: Ctx):
     """清空整个隔离区（用户主动确认，不可恢复）。"""
-    with _STATE_LOCK:
+    with _STATE_LOCK, _state_file_lock(ctx):
         rows = [r for r in _tx_rows(ctx) if r.get("kind") in _TX_QUARANTINE_KINDS]
         removed, total, errors = 0, 0, []
         for b in rows:
@@ -1533,54 +1631,69 @@ def empty_quarantine(ctx: Ctx):
         orphan_bytes = 0
         try:
             for d in ctx.quarantine_dir.iterdir():
-                if d.is_dir():
-                    if d.name not in indexed:
-                        orphans += 1
-                        try:
-                            orphan_bytes += sum(os.path.getsize(os.path.join(dp, fn))
-                                                for dp, _, fns in os.walk(d) for fn in fns)
-                        except OSError:
-                            pass
-                    shutil.rmtree(d, ignore_errors=True)
-        except OSError:
-            pass
+                if not d.is_dir():
+                    continue
+                if d.name not in indexed:
+                    orphans += 1
+                    try:
+                        orphan_bytes += sum(os.path.getsize(os.path.join(dp, fn))
+                                            for dp, _, fns in os.walk(d) for fn in fns)
+                    except OSError:
+                        pass
+                    try:
+                        shutil.rmtree(d)
+                    except OSError as exc:
+                        errors.append(f"孤儿目录 {d.name}: {exc}")
+        except OSError as exc:
+            errors.append(str(exc))
         ctx.log(f"empty quarantine: {removed} batches, orphans={orphans}, {human(total)}")
-        return {"ok": True, "removed": removed, "bytes": total, "errors": errors,
+        return {"ok": not errors, "removed": removed, "bytes": total, "errors": errors,
                 "orphans": orphans, "orphan_bytes": orphan_bytes}
 
 
 def purge(ctx: Ctx, days=None):
     keep_days = int(days if days is not None else ctx.config["quarantine"]["keep_days"])
     cutoff = time.time() - keep_days * 86400
-    removed_ids = set()
     removed = 0
     removed_bytes = 0
-    for b in ctx.batches():
-        if (b.get("kind") or "manual") not in _TX_QUARANTINE_KINDS:
-            continue                # 整理 / AI 归档批次不属于隔离区，不能被 30 天清理
-        bid = b["id"]
-        bdir = Path(b.get("cleanup_root") or (ctx.quarantine_dir / bid))
-        if not _under_dir(bdir, ctx.quarantine_dir):
-            continue                # N9：只动隔离区内的目录
-        try:
+    errors = []
+    # P1：purge 全程持锁，与 undo 串行；按当前索引逐批处理，失败保留索引行
+    with _QUARANTINE_LOCK, _state_file_lock(ctx):
+        rows = _tx_rows(ctx)
+        keep_rows = []
+        for b in rows:
+            kind = b.get("kind") or "manual"
+            if kind not in _TX_QUARANTINE_KINDS:
+                keep_rows.append(b)
+                continue
+            bid = b["id"]
+            bdir = Path(b.get("cleanup_root") or (ctx.quarantine_dir / bid))
+            if not _under_dir(bdir, ctx.quarantine_dir):
+                keep_rows.append(b)
+                errors.append(f"{bid}: 清理目录越界，已跳过")
+                continue
             if not bdir.exists():
-                removed_ids.add(bid)        # 目录已被手工删掉：清理索引即可
+                # 目录已被手工删掉：只清索引行
                 continue
-            if bdir.stat().st_mtime > cutoff:
+            try:
+                if bdir.stat().st_mtime > cutoff:
+                    keep_rows.append(b)
+                    continue
+                size = sum(os.path.getsize(os.path.join(dp, fn))
+                           for dp, _, fns in os.walk(bdir) for fn in fns)
+                shutil.rmtree(bdir)
+            except OSError as exc:
+                keep_rows.append(b)
+                errors.append(f"{bid}: {exc}")
                 continue
-            removed_bytes += sum(os.path.getsize(os.path.join(dp, fn))
-                                 for dp, _, fns in os.walk(bdir) for fn in fns)
-            shutil.rmtree(bdir, ignore_errors=True)
-            removed_ids.add(bid)
             removed += 1
-        except OSError:
-            pass
-    if removed_ids:
-        # N6：锁内重新读索引，只删「我确实清理掉的 id」，不整表回写旧快照
-        with _STATE_LOCK:
-            _tx_save_rows(ctx, [r for r in _tx_rows(ctx) if r["id"] not in removed_ids])
+            removed_bytes += size
+        _tx_save_rows(ctx, keep_rows)
     ctx.log(f"purge: removed={removed} bytes={human(removed_bytes)}")
-    return {"ok": True, "removed": removed, "bytes": removed_bytes, "keep_days": keep_days}
+    out = {"ok": not errors, "removed": removed, "bytes": removed_bytes, "keep_days": keep_days}
+    if errors:
+        out["errors"] = errors[:10]
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -2256,7 +2369,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.9.1 · 全部本地运行</div>
+      <div>v2.9.2 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2450,7 +2563,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
             <button class="btn sm" id="btnMrStop" style="display:none">停止</button>
             <button class="btn sm" id="btnMrReveal">在 Finder 显示</button>
           </div>
-          <div class="note">只读采样：系统内存 + 各 App 组 RSS。适合记录多浏览器、代码检查模型、后台服务、本地微调时的真实峰值；不参与清理。RSS 含共享内存，仅作对比。</div>
+          <div class="note">只读采样：系统内存 + 各 App 组 RSS。适合记录 项目 多浏览器、Qoder 检查、项目后台、本地微调时的真实峰值；不参与清理。RSS 含共享内存，仅作对比。</div>
           <div id="mrStats" style="display:flex;flex-wrap:wrap;gap:16px;margin:8px 0 4px;font-size:12px;color:var(--ink2)"></div>
           <div id="mrSpark" style="margin:6px 0 8px;min-height:56px"></div>
           <div id="mrGroups"><div class="empty">开始记录后显示各 App 组峰值</div></div>
@@ -2462,7 +2575,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.9.1 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.9.2 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -2475,7 +2588,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
             <ul>
               <li>所有清理/卸载都是<b>先移到隔离区</b>（<code>~/清理隔离区/</code>），可一键撤销</li>
               <li>隔离满 30 天后才真正删除；你也可以手动「立即清空」</li>
-              <li>敏感目录（私密资料、项目源码…）只提示，不自动动</li>
+              <li>敏感目录（private、项目、项目源码…）只提示，不自动动</li>
               <li>数据库 / 密钥 / .app / 符号链接永不作为删除候选</li>
               <li>网页服务只绑定 <code>127.0.0.1</code></li>
             </ul>
@@ -2643,6 +2756,10 @@ $$(".nav-btn").forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
 async function loadState(){
   const d = await api("/api/state");
   if(d && d.generated !== undefined){
+    const oldScan = S.data && S.data.scan_id;
+    if(oldScan && d.scan_id !== undefined && d.scan_id !== oldScan){
+      S.selectedClean.clear();
+    }
     S.data = d;
     setScanning(!!d.scanning);
   }
@@ -2662,6 +2779,7 @@ function setScanning(on){
   const b = $("#btnRescan");
   b.disabled = on;
   b.textContent = on ? "扫描中…" : "重新扫描";
+  if (typeof updateSel === "function") updateSel();
 }
 let scanPollTimer = null;
 function pollScan(){
@@ -2670,6 +2788,10 @@ function pollScan(){
     scanPollTimer = null;
     const d = await api("/api/state");
     if(d && d.generated !== undefined){
+      const oldScan = S.data && S.data.scan_id;
+      if(oldScan && d.scan_id !== undefined && d.scan_id !== oldScan){
+        S.selectedClean.clear();
+      }
       S.data = d;
       setScanning(!!d.scanning);
       renderClean();
@@ -2693,7 +2815,7 @@ function renderClean(){
   if($("#cleanSum")){
     $("#cleanSum").textContent = `共 ${items.length} 项 · 可回收 ${human(items.reduce((a,b)=>a+b.size,0))}`;
   }
-  const key = `${d.generated}|${items.length}|${!!d.scanning}|${(d.quarantine||[]).length}|${qtext}|${S.cleanSort}`;
+  const key = `${d.generated}|${d.scan_id||""}|${items.length}|${!!d.scanning}|${(d.quarantine||[]).length}|${qtext}|${S.cleanSort}`;
   if(key === S.lastKey) return;
   S.lastKey = key;
   const auto = d.auto || {};
@@ -2801,7 +2923,9 @@ async function onCleanClick(e){
     const n = (S.data?.quarantine||[]).length;
     if(await askConfirm(`清空整个隔离区？\n共 ${n} 批文件会被永久删除，不可恢复。`, {danger:true, ok:"全部删除"})){
       const r = await api("/api/purge",{all:true});
-      toast(r.ok ? `已清空隔离区（${r.removed} 批 / ${human(r.bytes)}）` : "清空失败："+(r.error||""));
+      const extra = (r.errors && r.errors.length) ? `，${r.errors.length} 项失败` : "";
+      toast(r.ok ? `已清空隔离区（${r.removed} 批 / ${human(r.bytes)}${extra}）`
+                 : "清空失败："+(r.error||(r.errors||[]).join("；")));
       await loadState();
     }
     return;
@@ -2852,27 +2976,28 @@ async function onCleanClick(e){
 function updateSel(){
   const n = S.selectedClean.size;
   $("#selInfo").textContent = `已选 ${n} 项`;
-  $("#btnApply").disabled = n===0;
-  $("#btnKeep").disabled = n===0;
+  $("#btnApply").disabled = S.scanning || n===0;
+  $("#btnKeep").disabled = S.scanning || n===0;
 }
 async function applySelected(){
+  if(S.scanning){ toast("正在扫描，请等扫描完成再操作"); return; }
   const ids = [...S.selectedClean]; if(!ids.length) return;
   const action = {};
   for(const it of (S.data?.items||[])) action[it.id] = it.action;
   const org = ids.filter(i=>action[i]==="organize");
   const qtz = ids.filter(i=>action[i]!=="organize");
   const out = [];
-  if(qtz.length){ const r = await api("/api/apply",{action:"quarantine",ids:qtz});
+  if(qtz.length){ const r = await api("/api/apply",{action:"quarantine",ids:qtz,scan_id:S.data?.scan_id});
     out.push(r.ok ? `已隔离 ${r.count} 项（${human(r.bytes)}）`
                   : "失败（已自动回滚）："+(r.error||"")); }
-  if(org.length){ const r = await api("/api/apply",{action:"organize",ids:org});
+  if(org.length){ const r = await api("/api/apply",{action:"organize",ids:org,scan_id:S.data?.scan_id});
     out.push(r.ok ? `已归档 ${r.count} 项` : "失败："+(r.error||"")); }
   toast(out.join("；"));
   S.selectedClean.clear(); await loadState();
 }
 async function keepSelected(){
   const ids=[...S.selectedClean]; if(!ids.length) return;
-  const r = await api("/api/apply",{action:"keep",ids});
+  const r = await api("/api/apply",{action:"keep",ids,scan_id:S.data?.scan_id});
   toast(r.ok ? `已忽略 ${r.count} 项，以后不再提示` : "失败");
   S.selectedClean.clear(); await loadState();
 }
@@ -3019,7 +3144,11 @@ async function doUninstall(){
     ? `\n\n⚠️ 这是 Apple 自带 App，删除后可能影响系统功能。\n需要输入管理员密码，删除后先进隔离区、仍可撤销。`
     : "";
   if(!await askConfirm(`确定卸载「${app.name}」？\nApp 和 ${paths.length} 项残留会移到隔离区（可撤销）。${extra}`, {danger:true, ok:"确定卸载"})) return;
-  const r = await api("/api/uninstall",{app: app.path, items: paths, include_app: true, force: !!app.system});
+  const appCb = document.querySelector('input.chk[data-path="__APP__"]');
+  const includeApp = appCb ? !!appCb.checked : true;
+  if(!includeApp && !paths.length){ toast("至少勾选 App 本体或一项残留"); return; }
+  const r = await api("/api/uninstall",{app: app.path, items: paths,
+    include_app: includeApp, force: !!app.system});
   if(r.ok){
     toast(`已卸载 ${r.app}（${r.count} 项 / ${human(r.bytes)}）—— 可在隔离区撤销`);
     S.selectedApp = null; S.files=null; S.selectedLeft.clear();
@@ -3156,7 +3285,8 @@ async function loadOrgBatches(){
       <span class="lb">${esc(b.count)} 项</span>
       <span class="sz2">${human(b.bytes)}</span>
       <span class="why">${esc(b.dir)} · ${esc(b.when)}</span>
-      <button class="btn sm" data-org-undo="${esc(b.batch)}">撤销</button></div>`).join("")}
+      <button class="btn sm" data-org-undo="${esc(b.batch)}">撤销</button>
+      <button class="btn sm del" data-org-discard="${esc(b.batch)}">删除记录</button></div>`).join("")}
   </div>`;
   box.onclick = async e => {
     const u = e.target.closest("[data-org-undo]");
@@ -3669,10 +3799,13 @@ def build_page_data(ctx: Ctx):
     pending = ctx.pending()
     batches = ctx.batches()
     q = []
-    for b in batches[-20:]:
+    qrows = [b for b in batches
+             if (b.get("kind") or "manual") in _TX_QUARANTINE_KINDS]
+    for b in qrows[-20:]:
         q.append({"batch": b["batch"], "when": b["when"], "count": b.get("count", 0),
                   "bytes": b.get("bytes", 0), "kind": b.get("kind", "")})
     data = {"generated": pending.get("generated"),
+            "scan_id": pending.get("scan_id", ""),
             "scanning": scan_running(),
             "scan_seconds": pending.get("scan_seconds", 0),
             "files_scanned": pending.get("files_scanned", 0),
@@ -3768,8 +3901,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             self._json(build_page_data(self.ctx))
         elif path == "/api/ping":
-            self._json({"ok": True, "app": "cleaner",
-                        "token": os.environ.get("CLEANER_TOKEN", "")})
+            # 只有带正确 token 的本机调用才回传 token；避免任意本机进程直接拿走
+            supplied = self.headers.get("X-Cleaner-Token") or ""
+            if self.token and supplied != self.token:
+                self._json({"ok": True, "app": "cleaner"})
+            else:
+                self._json({"ok": True, "app": "cleaner",
+                            "token": self.token or ""})
         elif path == "/api/ui-state":
             try:
                 self._json(ui_state(self.ctx))
@@ -3825,6 +3963,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._json({"ok": False, "error": str(exc)}, 500)
         elif path == "/api/storage/export":
+            supplied = self.headers.get("X-Cleaner-Token") or ""
+            if self.token and supplied != self.token:
+                self._deny("缺少或错误的客户端令牌"); return
             try:
                 self._json({"ok": True, "path": export_storage_image(self.ctx)})
             except Exception as exc:  # noqa: BLE001
@@ -3892,8 +4033,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403); return
         if not self._host_ok() or not self._origin_ok():
             self._deny("拒绝跨站/非本机请求"); return
-        ctype = (self.headers.get("Content-Type") or "").lower()
-        if not ctype.startswith("application/json"):
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
             self._deny("Content-Type 必须是 application/json"); return
         if self.token and self.headers.get("X-Cleaner-Token") != self.token:
             self._deny("缺少或错误的客户端令牌"); return
@@ -3903,10 +4044,17 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         except Exception:  # noqa: BLE001
             self._json({"ok": False, "error": "bad json"}, 400); return
+        if not isinstance(payload, dict):
+            self._json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400); return
         try:
             if path == "/api/apply":
-                res = apply_items(self.ctx, payload.get("ids") or [],
-                                  payload.get("action") or "quarantine")
+                ids = payload.get("ids") or []
+                action = payload.get("action") or "quarantine"
+                scan_id = payload.get("scan_id")
+                if not isinstance(ids, list) or not isinstance(action, str) or \
+                        (scan_id is not None and not isinstance(scan_id, str)):
+                    self._json({"ok": False, "error": "apply 参数类型错误"}, 400); return
+                res = apply_items(self.ctx, ids, action, scan_id)
             elif path == "/api/undo":
                 res = undo_batch(self.ctx, payload.get("batch"))
             elif path == "/api/purge":
@@ -3981,7 +4129,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/ai-artifacts/undo":
                 res = ai_undo(self.ctx, payload.get("batch") or "")
             elif path == "/api/reveal":
-                target = (payload.get("path") or "").strip()
+                raw_target = payload.get("path")
+                if not isinstance(raw_target, str):
+                    self._json({"ok": False, "error": "path 必须是字符串"}, 400); return
+                target = raw_target.strip()
                 if not target or not os.path.exists(target):
                     self._json({"ok": False, "error": "路径不存在"}, 400); return
                 rp = os.path.realpath(target)
@@ -4022,6 +4173,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json({"ok": False, "error": "not found"}, 404); return
             self._json(res)
+        except (TypeError, ValueError) as exc:
+            self.ctx.log(f"api bad request {path}: {exc}")
+            self._json({"ok": False, "error": "参数类型错误"}, 400)
         except Exception as exc:  # noqa: BLE001
             self.ctx.log(f"api error {path}: {exc}")
             self._json({"ok": False, "error": str(exc)}, 500)
@@ -4798,6 +4952,19 @@ def organize_plan(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
             target_dir = base / folder
             if p.parent != base:
                 continue
+            # 目标分类目录本身可能是符号链接：不能把文件移出所选目录
+            try:
+                if target_dir.is_symlink():
+                    skipped.append(p.name)
+                    continue
+                base_rp = Path(os.path.realpath(str(base)))
+                target_rp = Path(os.path.realpath(str(target_dir)))
+                if target_rp != base_rp and not str(target_rp).startswith(str(base_rp) + os.sep):
+                    skipped.append(p.name)
+                    continue
+            except OSError:
+                skipped.append(p.name)
+                continue
             dst = target_dir / p.name
             key = str(dst)
             if key in used:
@@ -4812,9 +4979,6 @@ def organize_plan(ctx: Ctx, dir_path: str, rule: str = "ext") -> dict:
                         dst = cand
                         break
                     i += 1
-                conflicts = True
-            else:
-                conflicts = False
             used.add(str(dst))
             moves.append({"src": str(p), "dst": str(dst),
                           "size": p.stat().st_size, "folder": folder})
@@ -5064,15 +5228,11 @@ def _ai_candidate(p: Path, ctx: Ctx, ai_dir: Path, checked: bool = False) -> boo
             return False
         if "归档" in str(p):
             return False
-        if not checked:
-            if is_under(p, ctx.sensitive):
-                return False
-            if is_under(p, [ctx.quarantine_dir]):
-                return False
-        if checked:
-            pn = _norm_one(str(p))
-            an = _norm_one(str(ai_dir))
-            return pn == an or pn.startswith(an + os.sep)
+        # checked=True 只表示“目录遍历时已做过一次过滤”，不能据此丢掉 loose dirs
+        if is_under(p, ctx.sensitive):
+            return False
+        if is_under(p, [ctx.quarantine_dir]):
+            return False
         if is_under(p, [ai_dir]):
             return True
         hints = tuple(ctx.config.get("ai_md_name_hints") or [])
@@ -5131,7 +5291,6 @@ def _scan_ai_artifacts(ctx: Ctx) -> dict:
     seen = set()
     sens_norm = [_norm_one(str(x)) for x in ctx.sensitive]
     q_norm = _norm_one(str(ctx.quarantine_dir))
-    ai_norm = _norm_one(str(ai_dir))
 
     def _pruned_dir(d: Path) -> bool:
         dn = _norm_one(str(d))
@@ -5347,7 +5506,7 @@ def storage_info(ctx: Ctx, force: bool = False) -> dict:
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         sizes = list(ex.map(size_of, [paths for _, paths in groups]))
     known = 0
-    for (name, _paths), size in zip(groups, sizes):
+    for (name, _paths), size in zip(groups, sizes):  # noqa: B905
         known += size
         cats.append({"name": name, "bytes": size, "color": STORAGE_COLORS.get(name, "#bbbbbb")})
     other = max(0, used - known)
@@ -5442,7 +5601,7 @@ def _dir_size(p: Path, cap_files: int = 200000) -> int:
             return p.stat().st_size
     except OSError:
         return 0
-    for dp, dns, fns in os.walk(p):
+    for dp, _dns, fns in os.walk(p):
         for fn in fns:
             n += 1
             if n > cap_files:
@@ -5728,7 +5887,7 @@ def find_app_leftovers(app_path: str, home=None) -> dict:
         keys = list(found)
         workers = min(8, max(2, len(keys)))
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            for k, sz in zip(keys, ex.map(lambda kk: _du_size(Path(kk)), keys)):
+            for k, sz in zip(keys, ex.map(lambda kk: _du_size(Path(kk)), keys)):  # noqa: B905
                 found[k]["size"] = sz
     items = sorted(found.values(), key=lambda x: (x["admin"], -x["size"]))
     # 归类说明
@@ -5932,7 +6091,7 @@ def cmd_doctor(ctx, args):
         print("     授权后跑：launchctl kickstart -k gui/%d/local.cleaner.schedule" % os.getuid())
         print("     再跑本命令确认 ❌ 消失。")
         print("  B. 不授权：定时任务只清非保护区域；桌面/文稿/下载请手动在终端跑：")
-        print("     python3 %s scan && python3 %s review" % (app / "cleaner.py", app / "cleaner.py"))
+        print("     python3 %s scan && python3 %s review" % (APP_DIR / "cleaner.py", APP_DIR / "cleaner.py"))
     else:
         print("全部可访问：定时任务可以覆盖所有目录。")
 

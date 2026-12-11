@@ -1421,5 +1421,130 @@ class StorageTests(Base):
                              data["used"] + 1024 * 1024)
 
 
+class RegressionV292Tests(Base):
+    def test_扫描id稳定且旧扫描id被拒绝(self):
+        f = self.home / "Downloads/old.zip"
+        touch(f, 5000, OLD)
+        p1 = m.scan(self.ctx, dry_run=False)
+        item = next(i for i in p1["items"] if i["kind"] == "archive")
+        old_sid = p1["scan_id"]
+        # 重扫：同一路径 id 不变
+        p2 = m.scan(self.ctx, dry_run=False)
+        same = next(i for i in p2["items"] if i["path"] == str(f))
+        self.assertEqual(item["id"], same["id"])
+        self.assertNotEqual(old_sid, p2["scan_id"])
+        r = m.apply_items(self.ctx, [same["id"]], "quarantine", old_sid)
+        self.assertFalse(r.get("ok"))
+        self.assertTrue(r.get("stale"))
+        self.assertTrue(f.exists(), "过期选择不能移动文件")
+
+    def test_apply的count是实际移动数量(self):
+        a = self.home / "Downloads/a.zip"
+        b = self.home / "Downloads/b.zip"
+        touch(a, 5000, OLD)
+        touch(b, 6000, OLD)
+        p = m.scan(self.ctx, dry_run=False)
+        ids = [i["id"] for i in p["items"] if i["kind"] == "archive"]
+        self.assertEqual(len(ids), 2, [i for i in p["items"] if i["kind"]=="archive"])
+        a.unlink()
+        r = m.apply_items(self.ctx, ids, "quarantine")
+        self.assertTrue(r.get("ok"), r)
+        self.assertEqual(r["count"], 1, r)
+
+    def test_重复文件跳过never_suffix(self):
+        a = self.home / "Downloads/a.pem"
+        b = self.home / "Documents/b.pem"
+        touch(a, 4096, OLD)
+        b.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(a, b)
+        p = m.scan(self.ctx, dry_run=False)
+        self.assertFalse(any(i["kind"] == "duplicate" and
+                             i["path"].endswith(".pem") for i in p["items"]))
+
+    def test_AI_loose目录回归(self):
+        touch(self.home / "Desktop/体检报告.md", 100, OLD)
+        d = m.ai_artifacts(self.ctx, force=True)
+        self.assertTrue(any(f["path"].endswith("Desktop/体检报告.md") for f in d["files"]), d)
+
+    def test_隔离区列表只含隔离批次(self):
+        folder = self.home / "整理测试"
+        touch(folder / "a.txt", 10, OLD)
+        org = m.organize_apply(self.ctx, str(folder), "ext")
+        self.assertTrue(org.get("ok"), org)
+        f = self.home / "Downloads/x.zip"
+        touch(f, 5000, OLD)
+        q = m.quarantine_batch(self.ctx, [{"path": str(f)}])
+        self.assertTrue(q.get("batch"), q)
+        data = m.build_page_data(self.ctx)
+        kinds = {(b.get("kind") or "manual") for b in data["quarantine"]}
+        self.assertFalse(kinds - set(m._TX_QUARANTINE_KINDS), kinds)
+        self.assertIn("manual", kinds)
+        self.assertNotIn("organize", kinds)
+
+    def test_整理目标符号链接被跳过(self):
+        folder = self.home / "整理符号链接"
+        folder.mkdir()
+        (folder / "a.txt").write_text("x")
+        outside = self.home / "私人"
+        outside.mkdir()
+        target = m._organize_target(folder, "smart", "a.txt", time.time())
+        (folder / target).symlink_to(outside, target_is_directory=True)
+        plan = m.organize_plan(self.ctx, str(folder), "smart")
+        self.assertTrue(plan.get("ok"), plan)
+        self.assertEqual(plan["count"], 0, plan)
+        self.assertIn("a.txt", plan["skipped"])
+
+    def test_doctor_拒绝目录不再NameError(self):
+        import contextlib, io
+        desk = self.home / "Desktop"
+        desk.mkdir(parents=True, exist_ok=True)
+        os.chmod(desk, 0)
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                m.cmd_doctor(self.ctx, None)
+            self.assertIn("完全磁盘访问", out.getvalue())
+        finally:
+            os.chmod(desk, 0o755)
+
+
+class HTTPValidationV292Tests(Base):
+    def test_ContentType精确匹配与坏payload返回400(self):
+        import http.client, threading
+        from http.server import ThreadingHTTPServer
+        m.Handler.ctx = self.ctx
+        m.Handler.token = "testtoken"
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), m.Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def post(body, ctype):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/api/apply", body=body,
+                          headers={"Content-Type": ctype, "X-Cleaner-Token": "testtoken"})
+                r = c.getresponse(); data = r.read(); c.close()
+                return r.status, data
+            st, _ = post(b"{}", "application/jsonx")
+            self.assertEqual(st, 403)
+            st, _ = post(b"[]", "application/json")
+            self.assertEqual(st, 400)
+            st, _ = post(b"null", "application/json")
+            self.assertEqual(st, 400)
+            st, _ = post(b'{"ids": 1}', "application/json")
+            self.assertEqual(st, 400)
+            # ping 不带 token 不能泄露 token；带 token 才回传
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/api/ping")
+            r = c.getresponse(); body = r.read(); c.close()
+            self.assertEqual(r.status, 200)
+            self.assertNotIn("token", json.loads(body))
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/api/ping", headers={"X-Cleaner-Token": "testtoken"})
+            r = c.getresponse(); body = r.read(); c.close()
+            self.assertEqual(json.loads(body).get("token"), m.Handler.token)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
