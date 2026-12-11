@@ -2361,6 +2361,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
       <button class="nav-btn" data-tab="harness"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M9 4h6"/><path d="M9 12h.01"/><path d="M15 12h.01"/><path d="M9 16h6"/></svg></span><span class="lbl">AI 工作台</span></button>
       <button class="nav-btn" data-tab="organize"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M8 12h8"/><path d="M12 9v6"/></svg></span><span class="lbl">整理</span></button>
       <button class="nav-btn" data-tab="storage"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 7c0-1.7 4-3 9-3s9 1.3 9 3-4 3-9 3-9-1.3-9-3z"/><path d="M3 7v10c0 1.7 4 3 9 3s9-1.3 9-3V7"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/></svg></span><span class="lbl">系统</span></button>
+      <button class="nav-btn" data-tab="health"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-5 4 10 2-5h6"/><path d="M12 21s-7-4.5-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 11c0 5.5-7 10-7 10z"/></svg></span><span class="lbl">体检</span></button>
       <button class="nav-btn" data-tab="about"><span class="ico"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5v.5"/></svg></span><span class="lbl">关于</span></button>
     </nav>
     <div class="sidebar-foot">
@@ -2369,7 +2370,7 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
         使用指引
       </div>
       <div>隔离区：<b id="qstat">—</b></div>
-      <div>v2.9.2 · 全部本地运行</div>
+      <div>v2.9.3 · 全部本地运行</div>
     </div>
   </aside>
 
@@ -2570,12 +2571,34 @@ input[type=checkbox]:focus-visible{outline:2px solid color-mix(in srgb,var(--acc
         </div>
       </div>
 
+      <!-- ================= 电脑体检 ================= -->
+      <div class="panel" id="pan-health">
+        <div class="hcard" style="padding:20px">
+          <div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">
+            <div id="healthScore" style="font-size:56px;font-weight:700;line-height:1;color:var(--accent);font-variant-numeric:tabular-nums">—</div>
+            <div style="min-width:200px">
+              <div id="healthGrade" style="font-weight:600;font-size:17px">正在体检…</div>
+              <div id="healthSummary" class="note" style="margin:4px 0 0">只读检查，不会修改文件</div>
+            </div>
+            <span class="spacer" style="flex:1"></span>
+            <button class="btn sm" id="btnHealthRefresh">重新体检</button>
+          </div>
+          <div class="note" id="healthMeta" style="margin-top:10px"></div>
+        </div>
+        <div id="healthItems" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px">
+          <div class="empty">正在体检…</div>
+        </div>
+        <div class="note" style="margin-top:12px">
+          只读检查：系统版本 / 内存 / 磁盘 / 电池 / 温度 / 稳定性 / 权限。不会修改、删除、安装或上传任何数据。
+        </div>
+      </div>
+
       <!-- ================= 关于 ================= -->
       <div class="panel" id="pan-about">
         <div class="about">
           <img class="logo" src="/icon.png" alt="">
           <h2>清理助手</h2>
-          <div class="ver">v2.9.2 · 本地运行 · 无联网 · 无遥测</div>
+          <div class="ver">v2.9.3 · 本地运行 · 无联网 · 无遥测</div>
         <div class="hinfo" style="margin-top:12px" id="permAbout">
           <b>权限</b><br>
           <span id="permFolders">文件夹访问：检测中…</span><br>
@@ -2725,6 +2748,36 @@ function leftMeta(kind){
   return {what:"App 相关的数据文件。",advice:"确认不再需要这个 App 后可以删。"};
 }
 
+
+/* ============================ 电脑体检 ============================ */
+const HEALTH_LABEL = {good:"正常", warn:"注意", bad:"异常", na:"不适用"};
+const HEALTH_COLOR = {good:"#3a7a4d", warn:"#a8761f", bad:"#b4452f", na:"var(--mute)"};
+async function loadHealth(force){
+  const d = await api("/api/health" + (force ? "?force=1" : ""));
+  if(!d || !d.ok){ toast(d && d.error ? d.error : "体检失败"); return; }
+  const score = Number(d.score || 0);
+  const color = score >= 75 ? "#3a7a4d" : score >= 60 ? "#a8761f" : "#b4452f";
+  $("#healthScore").textContent = String(score);
+  $("#healthScore").style.color = color;
+  $("#healthGrade").textContent = d.grade || "";
+  $("#healthGrade").style.color = color;
+  $("#healthSummary").textContent = d.summary || "";
+  $("#healthMeta").textContent = `上次体检：${d.generated || "—"} · 用时 ${d.duration || 0}s`;
+  const items = d.items || [];
+  $("#healthItems").innerHTML = items.map(it=>{
+    const c = HEALTH_COLOR[it.status] || "var(--mute)";
+    const label = HEALTH_LABEL[it.status] || it.status;
+    return `<div class="card" style="text-align:left;padding:14px">
+      <div class="k" style="display:flex;align-items:center;gap:8px">${esc(it.name)}
+        <span style="color:${c};font-size:11px;font-weight:600">● ${esc(label)}</span></div>
+      <div class="v" style="font-size:15px;margin-top:4px">${esc(it.value || "")}</div>
+      ${it.detail ? `<div class="note" style="margin:3px 0 0">${esc(it.detail)}</div>` : ""}
+      ${it.advice ? `<div class="note" style="margin:5px 0 0;color:${c}">${esc(it.advice)}</div>` : ""}
+    </div>`;
+  }).join("") || `<div class="empty">没有体检项</div>`;
+}
+$("#btnHealthRefresh").onclick = () => loadHealth(true);
+
 /* ============================ 导航 ============================ */
 function setTab(tab){
   S.tab = tab;
@@ -2737,7 +2790,7 @@ function setTab(tab){
   $("#btnRefreshStorage").style.display = tab==="storage" ? "" : "none";
   $("#btnRefreshHarness").style.display = tab==="harness" ? "" : "none";
   $("#actionbar").classList.toggle("hidden", tab!=="clean");
-  const titles = {clean:"清理", uninstall:"卸载软件", harness:"AI 工作台", organize:"整理", storage:"系统", about:"关于"};
+  const titles = {clean:"清理", uninstall:"卸载软件", harness:"AI 工作台", organize:"整理", storage:"系统", health:"电脑体检", about:"关于"};
   const st = $("#subtitle"); if(st) st.style.visibility = (tab==="clean") ? "visible" : "hidden";
   $("#title").textContent = titles[tab];
   if(tab==="clean"){
@@ -2748,6 +2801,7 @@ function setTab(tab){
   if(tab==="harness"){ loadHarness(); }
   if(tab==="organize"){ loadOrgBatches(); }
   if(tab==="storage"){ loadStorage(); loadMemory(); loadMemsweep(); }
+  if(tab==="health"){ loadHealth(false); }
   if(tab==="about"){ loadPermission(); }
 }
 $$(".nav-btn").forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
@@ -3787,7 +3841,7 @@ document.addEventListener("keydown", e=>{
 })();
 window.addEventListener("hashchange", ()=>{
   const h = (location.hash||"").replace("#","");
-  if(["clean","uninstall","harness","organize","storage","about"].includes(h)) setTab(h);
+  if(["clean","uninstall","harness","organize","storage","health","about"].includes(h)) setTab(h);
 });
 </script>
 </body>
@@ -3926,6 +3980,14 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/memory/recorder":
             try:
                 self._json(mem_recorder_status(self.ctx))
+            except Exception as exc:  # noqa: BLE001
+                self._json({"ok": False, "error": str(exc)}, 500)
+        elif path == "/api/health":
+            try:
+                from urllib.parse import parse_qs
+                qs = parse_qs(urlparse(self.path).query)
+                force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                self._json(health_check(self.ctx, force=force))
             except Exception as exc:  # noqa: BLE001
                 self._json({"ok": False, "error": str(exc)}, 500)
         elif path == "/api/organize/plan":
@@ -4702,6 +4764,245 @@ def memory_purge(ctx: Ctx) -> dict:
     ctx.log(f"memory purge: {'ok' if ok else err}")
     return {"ok": ok, "error": None if ok else err}
 
+
+
+
+# --------------------------------------------------------------------------
+# 电脑体检（只读）：系统/内存/磁盘/电池/温度/稳定性/权限
+# --------------------------------------------------------------------------
+_HEALTH_LOCK = threading.Lock()
+_HEALTH_CACHE = {"at": 0.0, "data": None}
+
+
+def _health_cmd(argv, timeout=10):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _health_battery():
+    """读取电池健康；台式机/无电池返回 na。"""
+    out = _health_cmd(["/usr/sbin/system_profiler", "SPPowerDataType"], timeout=12)
+    if not out:
+        return {"status": "na", "value": "没有读到电池信息", "detail": ""}
+    cycle = None
+    condition = ""
+    capacity = None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Cycle Count:"):
+            try: cycle = int(re.sub(r"[^0-9]", "", line.split(":", 1)[1]) or 0)
+            except ValueError: pass
+        elif line.startswith("Condition:"):
+            condition = line.split(":", 1)[1].strip()
+        elif line.startswith("Maximum Capacity:"):
+            try: capacity = int(re.sub(r"[^0-9]", "", line.split(":", 1)[1]) or 0)
+            except ValueError: pass
+    if cycle is None and not condition:
+        return {"status": "na", "value": "没有电池（台式机）", "detail": ""}
+    status = "good"
+    if condition.lower() not in ("normal", "正常") or (capacity is not None and capacity < 80):
+        status = "warn"
+    if (capacity is not None and capacity < 60) or condition.lower() in ("service", "维修"):
+        status = "bad"
+    parts = []
+    if cycle is not None: parts.append("循环 %d 次" % cycle)
+    if condition: parts.append("状态 %s" % condition)
+    if capacity is not None: parts.append("最大容量 %d%%" % capacity)
+    return {"status": status, "value": " · ".join(parts) or "电池信息", "detail": ""}
+
+
+def _health_crashes(ctx: Ctx):
+    d = ctx.home / "Library/Logs/DiagnosticReports"
+    since = time.time() - 7 * 86400
+    ips, jetsam = [], []
+    try:
+        for p in d.glob("*.ips"):
+            try:
+                if p.stat().st_mtime < since:
+                    continue
+            except OSError:
+                continue
+            name = p.name
+            if name.startswith(("SFA-", "Analytics", "proactive_event_tracker")):
+                continue
+            ips.append(p)
+            if "Jetsam" in name:
+                jetsam.append(p)
+    except OSError:
+        pass
+    n = len(ips)
+    if n == 0:
+        status = "good"
+    elif n <= 2 and not jetsam:
+        status = "warn"
+    elif n <= 5:
+        status = "warn"
+    else:
+        status = "bad"
+    detail = "近 7 天崩溃/内存事件 %d 个" % n
+    if jetsam:
+        detail += "（含 %d 个内存压力事件）" % len(jetsam)
+    return {"status": status, "value": ("近 7 天无崩溃记录" if n == 0 else detail), "detail": ""}
+
+
+def _health_build(ctx: Ctx) -> dict:
+    t0 = time.time()
+    items = []
+
+    # ---- 系统 ----
+    prod = _health_cmd(["/usr/bin/sw_vers", "-productVersion"])
+    build = _health_cmd(["/usr/bin/sw_vers", "-buildVersion"])
+    model = _health_cmd(["/usr/sbin/sysctl", "-n", "hw.model"])
+    chip = _health_cmd(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"])
+    boot = _health_cmd(["/usr/sbin/sysctl", "-n", "kern.boottime"])
+    up = ""
+    m = re.search(r"sec\s*=\s*(\d+)", boot or "")
+    if m:
+        sec = max(0, int(time.time()) - int(m.group(1)))
+        up = "%d 天 %d 小时" % (sec // 86400, (sec % 86400) // 3600)
+    items.append({"key": "system", "name": "系统", "status": "good",
+                  "value": ("macOS %s%s" % (prod or "?", "（%s）" % build if build else "")),
+                  "detail": " · ".join(x for x in [chip, model, ("已运行 " + up) if up else ""] if x),
+                  "advice": ""})
+
+    # ---- 内存 ----
+    try:
+        mem = memory_info(ctx)
+    except Exception:  # noqa: BLE001
+        mem = {}
+    used = int(mem.get("used", 0) or 0)
+    total = int(mem.get("total", 0) or 0)
+    swap = int(mem.get("swap_used", 0) or 0)
+    pressure = mem.get("pressure", "unknown")
+    mem_status = "good"
+    if pressure in ("warn", "critical") or swap > 256 * 1024 * 1024:
+        mem_status = "warn"
+    if pressure == "critical" or swap > 2 * 1024 * 1024 * 1024:
+        mem_status = "bad"
+    mem_advice = ""
+    if mem_status != "good":
+        mem_advice = "关闭不用的重型 App（Pixelmator/Qoder/多浏览器），或在「系统」页开启内存记录观察峰值。"
+    items.append({"key": "memory", "name": "内存", "status": mem_status,
+                  "value": "%s / %s · 压力%s" % (human(used), human(total),
+                                                  {"normal": "正常", "warn": "偏高", "critical": "紧张"}.get(pressure, "未知")),
+                  "detail": "缓存 %s · Swap %s" % (human(mem.get("cached", 0)), human(swap)),
+                  "advice": mem_advice})
+
+    # ---- 磁盘 ----
+    try:
+        du = shutil.disk_usage("/")
+        free_pct = (du.free / du.total * 100) if du.total else 0
+        disk_status = "good"
+        if free_pct < 10: disk_status = "bad"
+        elif free_pct < 20: disk_status = "warn"
+        disk_advice = ""
+        if disk_status != "good":
+            disk_advice = "到「清理」页处理大文件/旧安装包；重要数据先备份到外置盘或 NAS。"
+        items.append({"key": "disk", "name": "磁盘", "status": disk_status,
+                      "value": "可用 %s / %s（%.0f%%）" % (human(du.free), human(du.total), free_pct),
+                      "detail": "已用 %s" % human(du.used), "advice": disk_advice})
+    except OSError:
+        items.append({"key": "disk", "name": "磁盘", "status": "na",
+                      "value": "读取失败", "detail": "", "advice": ""})
+
+    # ---- CPU / 负载 ----
+    try:
+        load1 = os.getloadavg()[0]
+    except OSError:
+        load1 = 0.0
+    cores = os.cpu_count() or 1
+    ratio = load1 / max(1, cores)
+    proc_count = 0
+    try:
+        ps = subprocess.run(["/bin/ps", "-ax"], capture_output=True, text=True, timeout=8).stdout
+        proc_count = max(0, len(ps.splitlines()) - 1)
+    except Exception:  # noqa: BLE001
+        pass
+    cpu_status = "good"
+    if ratio > 1.0 or proc_count > 1200:
+        cpu_status = "warn"
+    if ratio > 1.6 or proc_count > 1600:
+        cpu_status = "bad"
+    items.append({"key": "cpu", "name": "CPU / 负载", "status": cpu_status,
+                  "value": "负载 %.2f / %d 核（%.0f%%）" % (load1, cores, min(999, ratio * 100)),
+                  "detail": "当前进程约 %d 个" % proc_count if proc_count else "",
+                  "advice": "负载持续偏高时，先看「系统」页内存排行，关掉不用的 App。" if cpu_status != "good" else ""})
+
+    # ---- 电池 ----
+    bat = _health_battery()
+    items.append({"key": "battery", "name": "电池", "status": bat["status"],
+                  "value": bat["value"], "detail": bat.get("detail", ""),
+                  "advice": "电池最大容量偏低时建议预约 Apple 检测。" if bat["status"] == "bad" else ""})
+
+    # ---- 温度 ----
+    therm = _health_cmd(["/usr/bin/pmset", "-g", "therm"], timeout=8)
+    low = (therm or "").lower()
+    thermal_status = "good"
+    if low and "no thermal warning" not in low:
+        thermal_status = "warn"
+    if "critical" in low or ("performance warning level has been recorded" in low
+                             and "no performance warning" not in low):
+        thermal_status = "bad"
+    items.append({"key": "thermal", "name": "温度", "status": thermal_status,
+                  "value": "无热警告" if thermal_status == "good" else "近期有热警告/降频",
+                  "detail": "pmset 热状态只读检查", "advice": "热警告反复出现时检查通风、后台大任务和电池状态。" if thermal_status != "good" else ""})
+
+    # ---- 稳定性 ----
+    crash = _health_crashes(ctx)
+    items.append({"key": "stability", "name": "稳定性", "status": crash["status"],
+                  "value": crash["value"], "detail": crash["detail"],
+                  "advice": "反复出现同名崩溃时，导出诊断报告并针对该 App 排查。" if crash["status"] != "good" else ""})
+
+    # ---- 权限 ----
+    try:
+        perm = permission_status(ctx)
+        fda = perm.get("fda")
+    except Exception:  # noqa: BLE001
+        fda = None
+    perm_status = "good" if fda is True else ("warn" if fda is False else "na")
+    items.append({"key": "permission", "name": "权限", "status": perm_status,
+                  "value": "完全磁盘访问已开启" if fda is True else ("完全磁盘访问未开启" if fda is False else "未确认"),
+                  "detail": "开启后才能完整扫描桌面/文稿/下载；照片图库不会被读取。",
+                  "advice": "系统设置 → 隐私与安全性 → 完全磁盘访问，添加清理助手并打开。" if fda is False else ""})
+
+    # ---- 评分 ----
+    weights = {"memory": 25, "disk": 25, "cpu": 10, "battery": 12,
+               "thermal": 8, "stability": 12, "permission": 8}
+    value = {"good": 100, "warn": 60, "bad": 25, "na": None}
+    num = den = 0
+    for it in items:
+        w = weights.get(it["key"], 0)
+        v = value.get(it["status"])
+        if w and v is not None:
+            num += w * v
+            den += w
+    score = round(num / den) if den else 100
+    if score >= 90: grade = "优秀"
+    elif score >= 75: grade = "良好"
+    elif score >= 60: grade = "注意"
+    else: grade = "需要处理"
+    bad = [it["name"] for it in items if it["status"] in ("bad", "warn") and it["key"] != "system"]
+    if bad:
+        summary = "整体%s；建议关注：%s。" % (grade, "、".join(bad[:4]))
+    else:
+        summary = "整体%s，没有发现明显异常。" % grade
+    return {"ok": True, "score": score, "grade": grade, "summary": summary,
+            "items": items, "generated": now_str(),
+            "duration": round(time.time() - t0, 2)}
+
+
+def health_check(ctx: Ctx, force=False) -> dict:
+    with _HEALTH_LOCK:
+        if not force and _HEALTH_CACHE["data"] is not None and time.time() - _HEALTH_CACHE["at"] < 60:
+            return _HEALTH_CACHE["data"]
+    data = _health_build(ctx)
+    with _HEALTH_LOCK:
+        _HEALTH_CACHE["at"] = time.time()
+        _HEALTH_CACHE["data"] = data
+    return data
 
 
 # --------------------------------------------------------------------------

@@ -1545,6 +1545,26 @@ class HTTPValidationV292Tests(Base):
         finally:
             srv.shutdown(); srv.server_close()
 
+class HealthTests(Base):
+    def test_体检返回完整评分(self):
+        d = m.health_check(self.ctx, force=True)
+        self.assertTrue(d.get("ok"), d)
+        self.assertGreaterEqual(d["score"], 0)
+        self.assertLessEqual(d["score"], 100)
+        self.assertIn(d["grade"], ("优秀", "良好", "注意", "需要处理"))
+        keys = {it["key"] for it in d["items"]}
+        for k in ("system", "memory", "disk", "cpu", "battery", "thermal", "stability", "permission"):
+            self.assertIn(k, keys)
+        for it in d["items"]:
+            self.assertIn(it["status"], ("good", "warn", "bad", "na"))
+            self.assertTrue(it["name"])
+
+    def test_体检不修改文件(self):
+        before = sorted(p.name for p in self.home.rglob("*"))
+        m.health_check(self.ctx, force=True)
+        after = sorted(p.name for p in self.home.rglob("*"))
+        self.assertEqual(before, after)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
