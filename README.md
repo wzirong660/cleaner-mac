@@ -19,6 +19,15 @@
 
 ---
 
+## 直接下载
+
+不想自己编译：到 [Releases](https://github.com/wzirong660/cleaner-mac/releases/latest) 下载 `cleaner-mac-v2.9.3.zip`，解压后把「清理助手.app」拖进「应用程序」。
+
+- 本次构建：**Apple Silicon（arm64）**，部署目标 **macOS 12+**，ad-hoc 签名、未做 Apple 公证。
+- 首次打开如果被系统拦截：在 Finder 里右键 App → 打开；若提示“已损坏，无法打开”，在终端执行 `xattr -dr com.apple.quarantine /Applications/清理助手.app`。
+
+---
+
 ## 为什么做这个
 
 市面上的清理工具大多**直接删**。对普通用户来说，"删错了能不能找回来"比"多清 2 GB"重要得多。
