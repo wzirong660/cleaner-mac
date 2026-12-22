@@ -3,16 +3,19 @@
 > 一个装在自己 Mac 上的清理 + 卸载小工具：**绝不直接删除**，所有动作先进隔离区、可撤销。
 >
 > 原生窗口（Swift + WKWebView），本地运行、不联网、无遥测。后端是单文件 Python，只用标准库。
+>
+> 当前版本：**v2.9.3**（2026-12-12）。
 
 ![platform](https://img.shields.io/badge/macOS-12%2B-7a6244)
 ![license](https://img.shields.io/badge/license-MIT-8f9a6b)
-![tests](https://img.shields.io/badge/tests-18%20passing-3a7a4d)
+![version](https://img.shields.io/badge/version-2.9.3-7a6244)
+![tests](https://img.shields.io/badge/tests-101%20passing-3a7a4d)
 
-| 清理 | 卸载 | AI 工作台 |
+| 清理 | 卸载 | 存储 |
 |---|---|---|
 | ![清理](docs/screenshots/clean.png) | ![卸载](docs/screenshots/uninstall.png) | ![存储](docs/screenshots/storage.png) |
 
-> 截图取自 v2.4，v2.7 新增了 AI 工作台、整理、系统（内存）页面，最新截图见 docs/screenshots/ 更新说明。
+> 截图取自早期版本（v2.4），用于展示基础界面。当前版本已新增 AI 工作台、AI 一次性文档、整理、系统/内存记录、电脑体检等页面，详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -31,7 +34,9 @@
 
 - **清理**：安全项（`.DS_Store`、`__pycache__`、临时文件）、AI 一次性文档、重复文件（内容哈希）、大文件（参考 Finder 上次使用时间）、旧安装包、旧截图、空文件夹
 - **卸载软件**：列出 App 及体积/图标/安全徽章，按 Bundle ID 找残留（应用数据/缓存/偏好/容器/启动项…）并逐条解释；系统 App 也能卸载（管理员密码 + 二次确认）；整体可撤销
-- **存储**：圆环图 + 分类占用，一键「导出为图片」
+- **AI 工作台 / AI 副产物**：识别 DSH、Qoder 等 AI 工具的会话、附件、缓存、日志和运行时；会话/凭据/运行时只展示，不参与自动清理
+- **整理**：选择文件夹 → 按类型/日期/智能分类预览 → 一键整理；不递归、不碰隐藏文件，可撤销
+- **系统 / 电脑体检**：存储圆环图与分类占用、导出图片；只读内存状态与内存记录（开发抓包，v2.9.1）；电脑体检评分（系统/内存/磁盘/CPU/电池/温度/稳定性/权限，v2.9.3）
 - **体验**：搜索/排序/全部展开、首次启动 5 步引导（下图）、自定义确认弹层、真实 App 图标、加载骨架屏
 
   <img src="docs/screenshots/guide.png" width="560" alt="首次启动引导">
@@ -42,7 +47,7 @@
 环境要求：macOS 12+，系统自带 Python 3（只用标准库），Xcode Command Line Tools（编译原生外壳需要）。
 
 ```bash
-git clone <你的仓库地址> cleaner-mac
+git clone https://github.com/wzirong660/cleaner-mac.git cleaner-mac
 cd cleaner-mac
 
 # 1) 编译原生 App 到 ~/Applications/清理助手.app
@@ -81,7 +86,7 @@ python3 cleaner.py doctor          # 权限诊断
 | `dup_keep` | 重复文件保留策略：`newest` / `oldest` |
 
 
-## 安全加固（v2.7）
+## 安全加固
 
 - **隔离批次唯一**：uuid 后缀 + 全局锁，杜绝同秒两批互相覆盖
 - **撤销不销毁数据**：恢复失败时不删批次、不删记录，可重试
@@ -89,6 +94,7 @@ python3 cleaner.py doctor          # 权限诊断
 - **本地 HTTP 防护**：Host/Origin/Sec-Fetch-Site 校验 + 随机客户端 token + 仅 `application/json`
 - **随机端口**：后端由内核分配端口（`--port 0`），外壳从日志读取
 - **原生外壳**：后端脚本打进 bundle（签名保护内）、后端身份+token 校验、stdin 管道看门狗、环境变量白名单、导航 origin 白名单、单实例
+- v2.8–v2.9.2 又补了跨进程锁、事务索引回写、路径归一化、HTTP 输入校验等修复，完整清单见 [CHANGELOG.md](CHANGELOG.md)
 
 ## 安全模型
 
@@ -105,7 +111,7 @@ python3 cleaner.py doctor          # 权限诊断
 bash tests/run.sh
 ```
 
-覆盖：分类扫描、重复文件策略、忽略规则、隔离/撤销、失败回滚、崩溃恢复、残留置信度、系统 App 二次确认、自我保护、配置损坏恢复、存储统计、单批/清空隔离区（18 个用例，全部使用临时目录，不碰真实数据）。
+覆盖：分类扫描、重复文件策略、忽略规则、隔离/撤销、失败回滚、崩溃恢复、残留置信度、系统 App 二次确认、自我保护、配置损坏恢复、存储统计、单批/清空隔离区（101 个用例，全部使用临时目录，不碰真实数据）。
 
 ## 项目结构
 
@@ -121,7 +127,7 @@ config.example.json    配置示例
 
 ## English TL;DR
 
-A macOS cleaner & uninstaller that **never hard-deletes**: everything is first moved to a quarantine folder with a manifest and can be undone. Native Swift shell + local Python (stdlib-only) backend; no network, no telemetry. Features: scan & explain junk files, uninstall apps with bundle-ID leftover detection (system apps supported with admin password), storage overview with image export, first-run guide. Run tests with `bash tests/run.sh`.
+A macOS cleaner & uninstaller that **never hard-deletes**: everything is first moved to a quarantine folder with a manifest and can be undone. Native Swift shell + local Python (stdlib-only) backend; no network, no telemetry. Features: scan & explain junk files, AI-byproduct cleanup, uninstall apps with bundle-ID leftover detection (system apps supported with admin password), organize files, storage/memory views, a computer health-check page, first-run guide. Run the 101-test suite with `bash tests/run.sh`.
 
 ## License
 
